@@ -1,6 +1,6 @@
-"""Peças da interface do Chat CAD (barra de título, aviso, tela inicial, área de digitação,
-passos das ferramentas, resposta em markdown, miniaturas). O tema vem de chatcad_theme /
-chatcad.qss; os ícones de chatcad_icons."""
+"""Reusable Chat CAD widgets for the dock, composer, tool steps, and rendered answers."""
+from chatcad_i18n import tr
+
 import html
 import json
 import math
@@ -9,7 +9,7 @@ import time
 
 try:
     from PySide import QtCore, QtGui, QtWidgets
-except ImportError:                                   # testes offscreen fora do FreeCAD
+except ImportError:                                   # Offscreen tests outside FreeCAD
     from PySide6 import QtCore, QtGui, QtWidgets
 
 import chatcad_icons as I
@@ -20,11 +20,11 @@ IMG_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 
 
 # ---------------------------------------------------------------------------
-# peças básicas
+# Basic widgets
 # ---------------------------------------------------------------------------
 
 class Clickable(QtWidgets.QFrame):
-    """QFrame clicável e focável por Tab (Enter/Espaço)."""
+    """A clickable frame with Tab, Enter, and Space support."""
     clicked = QtCore.Signal()
 
     def __init__(self, obj, parent=None):
@@ -36,7 +36,7 @@ class Clickable(QtWidgets.QFrame):
         self.setFocusPolicy(QtCore.Qt.TabFocus)
 
     def mousePressEvent(self, e):
-        e.accept()                                       # sem isso o release não volta para cá
+        e.accept()                                       # Ensure the matching release returns to this widget.
 
     def mouseReleaseEvent(self, e):
         if e.button() == QtCore.Qt.LeftButton and self.rect().contains(e.position().toPoint()):
@@ -61,8 +61,7 @@ class ClickLabel(QtWidgets.QLabel):
 
 
 def plain_tip(text):
-    """Dica sempre como texto puro: o Qt lê como HTML o que parece marcação (ex.: "<b>" num comentário
-    do modelo ou no Label de um objeto do documento)."""
+    """Render tooltip content as plain text because labels and model comments may contain markup."""
     text = text or ""
     if "<" not in text:
         return text
@@ -70,8 +69,7 @@ def plain_tip(text):
 
 
 class ElidedLabel(QtWidgets.QLabel):
-    """Uma linha, cortada com "…" na largura disponível; o texto inteiro vai na dica.
-    Texto puro sempre: títulos e dicas vêm do modelo e de Labels do documento."""
+    """Elide a single line and show its full plain text in a tooltip."""
 
     def __init__(self, text="", parent=None, tip=None):
         super().__init__(parent)
@@ -101,7 +99,7 @@ class ElidedLabel(QtWidgets.QLabel):
         return QtCore.QSize(0, super().minimumSizeHint().height())
 
     def _chrome(self):
-        """Largura de padding/borda do QSS (o sizeHint do QLabel já conta com ela)."""
+        """Return the padding and border width already counted by QLabel.sizeHint()."""
         return max(0, super().sizeHint().width() - self.fontMetrics().horizontalAdvance(QtWidgets.QLabel.text(self)))
 
     def sizeHint(self):
@@ -117,7 +115,7 @@ class ElidedLabel(QtWidgets.QLabel):
 def tool_btn(obj, icon_name, tip, size=16, color=None):
     b = QtWidgets.QToolButton()
     b.setObjectName(obj)
-    b.setAutoRaise(True)                                  # autoRaise => cor de hover
+    b.setAutoRaise(True)                                  # autoRaise enables the hover color.
     b.setIcon(I.icon(icon_name, color or T["text3"], size, hover=T["text"]))
     b.setIconSize(QtCore.QSize(size, size))
     b.setToolTip(tip)
@@ -143,7 +141,9 @@ def _dpr():
 
 
 def rounded(pm, w, h=None, radius=8):
-    """Pixmap com cantos redondos, DPR correto; h => recorte 'cover' centralizado."""
+    """Round the pixmap at the device pixel ratio, optionally cropping to cover the requested
+    area.
+    """
     dpr = _dpr()
     if pm is None or pm.isNull():
         pm = QtGui.QPixmap(max(1, w), max(1, h or w))
@@ -168,7 +168,7 @@ def rounded(pm, w, h=None, radius=8):
 
 
 class ChevronMixin:
-    """Desenha um chevron à direita (o ::menu-indicator fica escondido no QSS)."""
+    """Draw a right-side chevron in place of Qt's styled menu indicator."""
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -177,18 +177,17 @@ class ChevronMixin:
         p.end()
 
 
-class MenuButton(ChevronMixin, QtWidgets.QPushButton):      # ccQuick (text-align só funciona em QPushButton)
+class MenuButton(ChevronMixin, QtWidgets.QPushButton):      # QPushButton supports the ccQuick text alignment rule.
     _chev_x = 22
 
 
 class ElidingToolButton(QtWidgets.QToolButton):
-    """QToolButton cujo texto encolhe com "…" quando falta espaço, sem forçar a largura do dock.
-    O texto inteiro fica em full_text (e na dica, a cargo de quem chama)."""
+    """Allow long tool-button labels to shrink. Retain the full text in full_text."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.full_text = ""
-        # QToolButton nasce Fixed: com Preferred o layout pode encolher até minimumSizeHint (texto com "…")
+        # Use Preferred sizing so a tool button can shrink to its elided minimum.
         self.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Fixed)
 
     def set_full_text(self, text):
@@ -226,14 +225,14 @@ class ElidingToolButton(QtWidgets.QToolButton):
     def _elide(self):
         if self.toolButtonStyle() == QtCore.Qt.ToolButtonIconOnly or not self.full_text:
             return
-        extra = self.sizeHint().width() - self._text_w(self.full_text)      # ícone + margens (+ chevron)
+        extra = self.sizeHint().width() - self._text_w(self.full_text)      # Icon, margins, and optional chevron
         avail = max(0, self.width() - extra)
         fits = self.width() >= self.sizeHint().width()
         text = self.full_text if fits else self.fontMetrics().elidedText(self.full_text, QtCore.Qt.ElideRight, avail)
         if text != self._shown():
             QtWidgets.QToolButton.setText(self, text)
 
-    def _shown(self):                                      # texto na tela (pode ter "…")
+    def _shown(self):                                      # Displayed text, possibly elided
         return QtWidgets.QToolButton.text(self)
 
 
@@ -259,12 +258,11 @@ class PillButton(ChevronMixin, ElidingToolButton):          # ccPill
 
 
 # ---------------------------------------------------------------------------
-# barra de título do dock (sem título duplicado)
+# Custom dock title bar
 # ---------------------------------------------------------------------------
 
 class DockTitleBar(QtWidgets.QFrame):
-    """titleBarWidget do QDockWidget. QFrame/QLabel ignoram mousePress => arrastar e
-    duplo clique (flutuar/encaixar) continuam com o QDockWidget."""
+    """Dock title bar that leaves drag and double-click behavior with QDockWidget."""
     newChat = QtCore.Signal()
 
     def __init__(self, dock=None):
@@ -291,23 +289,23 @@ class DockTitleBar(QtWidgets.QFrame):
         r2.setSpacing(6)
         self.dot = QtWidgets.QLabel()
         self.dot.setObjectName("ccDot")
-        self.state = ElidedLabel("verificando…")
+        self.state = ElidedLabel(tr('Checking…'))
         self.state.setObjectName("ccState")
         r2.addWidget(self.dot, 0, QtCore.Qt.AlignVCenter)
         r2.addWidget(self.state, 1)
         col.addLayout(r1)
         col.addLayout(r2)
         lay.addLayout(col, 1)
-        self.gear_btn = tool_btn("ccIconBtn", "settings", "Configurar a IA local")
+        self.gear_btn = tool_btn("ccIconBtn", "settings", tr('Local AI settings'))
         self.gear_btn.hide()
-        self.new_btn = tool_btn("ccIconBtn", "new-chat", "Nova conversa")       # sem Ctrl+N (é o "Novo" do FreeCAD)
+        self.new_btn = tool_btn("ccIconBtn", "new-chat", tr('New chat'))       # FreeCAD already uses Ctrl+N for New.
         self.new_btn.clicked.connect(self.newChat)
-        self.more_btn = tool_btn("ccIconBtn", "more", "Mais opções")
+        self.more_btn = tool_btn("ccIconBtn", "more", tr('More options'))
         self.more_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         self.sep = QtWidgets.QFrame()
         self.sep.setObjectName("ccTitleSep")
-        self.float_btn = tool_btn("ccWinBtn", "undock", "Desencaixar / encaixar", 12)
-        self.close_btn = tool_btn("ccWinBtn", "close", "Fechar painel (Ctrl+Shift+Espaço reabre)", 12)
+        self.float_btn = tool_btn("ccWinBtn", "undock", tr('Dock or undock panel'), 12)
+        self.close_btn = tool_btn("ccWinBtn", "close", tr('Close panel (Ctrl+Shift+Space to reopen)'), 12)
         self.float_btn.clicked.connect(self._toggle_float)
         self.close_btn.clicked.connect(self._close)
         for w in (self.gear_btn, self.new_btn, self.more_btn):
@@ -334,18 +332,18 @@ class DockTitleBar(QtWidgets.QFrame):
         if self.dock is not None:
             self.dock.close()
 
-    def set_native(self, native):            # fallback NativeTitleBar: barra do Qt fica, escondemos as nossas
+    def set_native(self, native):            # Use Qt's native title bar and hide the custom controls.
         for w in (self.float_btn, self.close_btn, self.sep):
             w.setVisible(not native)
 
-    def set_status(self, state, text, tip=None):   # ok | busy | off | idle — sempre com texto, nunca só cor
+    def set_status(self, state, text, tip=None):   # Always give the status a text label as well as a color.
         set_prop(self.dot, "state", state)
         self.state.setText(text)
         self.dot.setToolTip(tip or text)
 
 
 # ---------------------------------------------------------------------------
-# aviso (banner)
+# Connection banner
 # ---------------------------------------------------------------------------
 
 class Banner(QtWidgets.QFrame):
@@ -375,7 +373,7 @@ class Banner(QtWidgets.QFrame):
         self.action = QtWidgets.QPushButton()
         self.action.setObjectName("ccBtn")
         self.action.setCursor(QtCore.Qt.PointingHandCursor)
-        self.recheck = QtWidgets.QPushButton("Verificar de novo")
+        self.recheck = QtWidgets.QPushButton(tr('Check again'))
         self.recheck.setObjectName("ccBtn")
         self.recheck.setCursor(QtCore.Qt.PointingHandCursor)
         self.recheck.setIcon(I.icon("refresh", T["text2"], 14))
@@ -386,7 +384,7 @@ class Banner(QtWidgets.QFrame):
         col.addWidget(self.title)
         col.addWidget(self.text)
         col.addLayout(btns)
-        self.close_btn = tool_btn("ccMiniBtn", "close", "Dispensar", 12)
+        self.close_btn = tool_btn("ccMiniBtn", "close", tr('Dismiss'), 12)
         self.close_btn.clicked.connect(self.hide)
         lay.addWidget(self.icon, 0, QtCore.Qt.AlignTop)
         lay.addLayout(col, 1)
@@ -398,7 +396,7 @@ class Banner(QtWidgets.QFrame):
                      "info": ("info", T["info"])}[kind]
         self.kind = kind
         set_prop(self, "kind", kind)
-        for w in (self.title, self.text):      # as regras dos filhos dependem do [kind] do pai: repolir
+        for w in (self.title, self.text):      # Repolish children whose styles depend on the parent's kind.
             w.style().unpolish(w)
             w.style().polish(w)
         self.icon.setPixmap(I.pixmap(name, col, 16))
@@ -412,21 +410,20 @@ class Banner(QtWidgets.QFrame):
 
 
 # ---------------------------------------------------------------------------
-# tela inicial
+# Welcome screen
 # ---------------------------------------------------------------------------
 
 WORKFLOWS = [
-    ("wf-bracket", "Suporte de parede", "Com furos de parafuso e escareado",
-     "Quero um suporte de parede para "),
-    ("wf-box", "Caixa com tampa", "Caixas para eletrônica, com encaixe",
-     "Quero uma caixa com tampa para "),
-    ("wf-honeycomb", "Ventilação e colmeia", "Padrões vazados com borda sólida",
-     "Faça um padrão de colmeia vazado na face selecionada, mantendo uma borda sólida de 4 mm."),
-    ("wf-fillet", "Ajustar a peça atual", "Arredondar, furar, engrossar, mudar medidas",
-     "Na peça atual, quero "),
-    ("wf-print", "Preparar para impressão", "Checar paredes finas e exportar STL / 3MF",
-     "Verifique se a peça está boa para impressão 3D (paredes finas, sólido único, balanços) "
-     "e exporte um STL ao lado do arquivo."),
+    ("wf-bracket", tr('Wall mount'), tr('With countersunk screw holes'),
+     tr('I want a wall mount for ')),
+    ("wf-box", tr('Box with lid'), tr('Electronics enclosures with snap-fit lids'),
+     tr('I want a box with a lid for ')),
+    ("wf-honeycomb", tr('Ventilation and honeycomb'), tr('Open patterns with a solid border'),
+     tr('Make an open honeycomb pattern on the selected face, leaving a solid 4 mm border.')),
+    ("wf-fillet", tr('Adjust the current part'), tr('Round edges, drill holes, thicken walls, or change dimensions'),
+     tr('On the current part, I want to ')),
+    ("wf-print", tr('Prepare for printing'), tr('Check for thin walls and export STL / 3MF'),
+     tr('Check the part for 3D printing (thin walls, a single solid, and overhangs) and export an STL next to the document.')),
 ]
 
 
@@ -453,7 +450,7 @@ class WorkflowCard(Clickable):
         col.addWidget(s)
         self.chev = I.icon_label("chevron-right", T["text3"], 14)
         sp = self.chev.sizePolicy()
-        sp.setRetainSizeWhenHidden(True)                  # o texto não pula quando o chevron aparece
+        sp.setRetainSizeWhenHidden(True)                  # Reserve space so the chevron does not shift the text.
         self.chev.setSizePolicy(sp)
         self.chev.setVisible(False)
         h.addWidget(self.tile, 0, QtCore.Qt.AlignTop)
@@ -472,29 +469,29 @@ class WorkflowCard(Clickable):
 
 
 # ---------------------------------------------------------------------------
-# área de digitação
+# Composer
 # ---------------------------------------------------------------------------
 
-QUICK_ACTIONS = [   # (seção, ícone, rótulo, prompt, precisa_seleção)
-    ("Na seleção", "wf-fillet", "Arredondar a seleção",
-     "Arredonde as arestas selecionadas com raio de 3 mm, como parâmetro.", True),
-    ("Na seleção", "wf-hole", "Furo na face selecionada",
-     "Faça um furo passante de 5 mm no ponto que eu cliquei na face selecionada.", True),
-    ("Na seleção", "wf-honeycomb", "Colmeia na face selecionada",
-     "Faça um padrão de colmeia vazado na face selecionada, mantendo uma borda sólida de 4 mm.", True),
-    ("Na peça", "wf-explain", "Explicar a peça",
-     "Explique em poucas linhas como esta peça foi construída e quais parâmetros existem.", False),
-    ("Na peça", "wf-check", "Checar para impressão 3D",
-     "Verifique se a peça está boa para impressão 3D e me diga o que melhorar.", False),
-    ("Na peça", "download", "Exportar STL", "Exporte a peça final como STL na mesma pasta do arquivo.", False),
+QUICK_ACTIONS = [   # Section, icon, label, prompt, requires selection
+    (tr('On selection'), "wf-fillet", tr('Round selected edges'),
+     tr('Round the selected edges using a parametric radius of 3 mm.'), True),
+    (tr('On selection'), "wf-hole", tr('Hole through selected face'),
+     tr('Make a 5 mm through hole at the point I clicked on the selected face.'), True),
+    (tr('On selection'), "wf-honeycomb", tr('Honeycomb on selected face'),
+     tr('Make an open honeycomb pattern on the selected face, leaving a solid 4 mm border.'), True),
+    (tr('On part'), "wf-explain", tr('Explain the part'),
+     tr('Briefly explain how this part was built and which parameters it has.'), False),
+    (tr('On part'), "wf-check", tr('Check for 3D printing'),
+     tr('Check whether this part is suitable for 3D printing and tell me what to improve.'), False),
+    (tr('On part'), "download", tr('Export STL'), tr('Export the final part as an STL in the same folder as the document.'), False),
 ]
 
-PLACEHOLDER = {"agent": "Descreva o que você quer criar…",
-               "plan": "Pergunte ou peça um plano. A peça não será alterada."}
+PLACEHOLDER = {"agent": tr('Describe what you want to create…'),
+               "plan": tr('Ask a question or request a plan. This will not change the part.')}
 
 
 class ContextChip(ElidingToolButton):
-    """Seleção do FreeCAD que vai junto com a mensagem; encolhe com "…" no painel estreito."""
+    """Display the FreeCAD selection included with the message and elide it on narrow panels."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -508,23 +505,23 @@ class ContextChip(ElidingToolButton):
 
     def set_selection(self, text, on):
         if (text, on) == self._key:
-            return                                         # timer de 400 ms: não repolir à toa
+            return                                         # Avoid repolishing when the polling timer sees the same selection.
         self._key = (text, on)
         self.setIcon(I.icon("crosshair" if on else "eye-off", T["text2"] if on else T["text3"], 14, hover=T["text"]))
-        full = text if on else f"Ignorando: {text}"
-        tip = ("A seleção vai junto com a mensagem. Clique para ignorar." if on
-               else "Clique para mandar a seleção de novo.")
-        self.setToolTip(plain_tip(f"{full}\n{tip}"))      # o Label do objeto vem do documento
+        full = text if on else tr('Ignoring: {0}', text)
+        tip = (tr('The selection is included with your message. Click to ignore it.') if on
+               else tr('Click to include the selection again.'))
+        self.setToolTip(plain_tip(f"{full}\n{tip}"))      # The document supplies the object's label.
         self.setAccessibleName(full)
         set_prop(self, "off", not on)
         self.set_full_text(full)
 
-    def text(self):                                        # texto inteiro (o da tela pode ter "…")
+    def text(self):                                        # Full text, before elision
         return self.full_text
 
 
 class AttachThumb(QtWidgets.QFrame):
-    """Miniatura de um anexo, com × para remover e clique para desenhar por cima."""
+    """Attachment preview with controls to remove or annotate the image."""
     removed = QtCore.Signal(str)
     opened = QtCore.Signal(str)
 
@@ -536,7 +533,7 @@ class AttachThumb(QtWidgets.QFrame):
         self.setAttribute(QtCore.Qt.WA_StyledBackground)
         self.setFixedSize(52, 52)
         self.setCursor(QtCore.Qt.PointingHandCursor)
-        self.setToolTip("Clique para desenhar por cima")
+        self.setToolTip(tr('Click to draw on the image'))
         pic = QtWidgets.QLabel(self)
         pic.setGeometry(2, 2, 48, 48)
         pic.setPixmap(rounded(QtGui.QPixmap(path), 48, 48, 6))
@@ -547,8 +544,8 @@ class AttachThumb(QtWidgets.QFrame):
         x.setGeometry(33, 3, 16, 16)
         x.setIcon(I.icon("close", "#ffffff", 10))
         x.setIconSize(QtCore.QSize(10, 10))
-        x.setToolTip("Remover")
-        x.setAccessibleName("Remover anexo")
+        x.setToolTip(tr('Remove'))
+        x.setAccessibleName(tr('Remove attachment'))
         x.setCursor(QtCore.Qt.PointingHandCursor)
         x.clicked.connect(lambda: self.removed.emit(self.path))
 
@@ -577,16 +574,16 @@ class SendButton(QtWidgets.QToolButton):
         self.setIcon(I.icon("stop", T["text"], 14) if busy else
                      I.icon("arrow-up", T["inverse_text"], 16, disabled=T["text4"], stroke=2.25))
         self.setIconSize(QtCore.QSize(14, 14) if busy else QtCore.QSize(16, 16))
-        self.setToolTip("Parar (Esc)" if busy else "Enviar (Enter)")
-        self.setAccessibleName("Parar" if busy else "Enviar")
+        self.setToolTip(tr('Stop (Esc)') if busy else tr('Send (Enter)'))
+        self.setAccessibleName(tr('Stop') if busy else tr('Send'))
         set_prop(self, "busy", busy)
 
 
 class Prompt(QtWidgets.QPlainTextEdit):
     submitted = QtCore.Signal()
     stopRequested = QtCore.Signal()
-    imagePasted = QtCore.Signal(object)      # QImage (Ctrl+V de um print)
-    filesDropped = QtCore.Signal(list)       # caminhos de imagens arrastadas/coladas
+    imagePasted = QtCore.Signal(object)      # Image pasted from the clipboard
+    filesDropped = QtCore.Signal(list)       # Paths to dropped or pasted images
     focusChanged = QtCore.Signal(bool)
     dragActive = QtCore.Signal(bool)
     MIN_LINES, MAX_LINES = 2, 8
@@ -599,21 +596,21 @@ class Prompt(QtWidgets.QPlainTextEdit):
         self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.history, self._hist_i = [], None
-        # cor do texto de exemplo: placeholder-text-color no QSS (#ccPrompt)
+        # The QSS placeholder-text-color sets the hint color.
         self.document().documentLayout().documentSizeChanged.connect(self._fit)
         self._fit()
 
     def _fit(self, *_):
         lines = max(self.MIN_LINES, min(self.MAX_LINES, int(self.document().size().height())))
         m = self.contentsMargins()
-        # +2: o QPlainTextEdit só esconde a rolagem se a última linha couber com folga (sem isso,
-        # 2+ linhas já mostravam a barra com máximo 1)
+        # Allow two extra pixels so the last line fits without a scrollbar.
+        # A one-pixel scroll range would otherwise show the bar.
         self.setFixedHeight(math.ceil(lines * QtGui.QFontMetricsF(self.font()).lineSpacing())
                             + int(2 * self.document().documentMargin()) + m.top() + m.bottom() + 2)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        if e.oldSize().width() != e.size().width():         # a largura muda a quebra das linhas
+        if e.oldSize().width() != e.size().width():         # Reflow text after resizing.
             QtCore.QTimer.singleShot(0, self, self._fit)
 
     def changeEvent(self, e):
@@ -629,13 +626,13 @@ class Prompt(QtWidgets.QPlainTextEdit):
         super().focusOutEvent(e)
         self.focusChanged.emit(False)
 
-    def event(self, e):        # Esc é nosso só dentro do campo (não vira atalho global)
+    def event(self, e):        # Handle Escape in the composer without registering a global shortcut.
         if e.type() == QtCore.QEvent.ShortcutOverride and e.key() == QtCore.Qt.Key_Escape:
             e.accept()
             return True
         return super().event(e)
 
-    # colar / arrastar imagens -----------------------------------------------------
+    # Paste and drop images
     def canInsertFromMimeData(self, src):
         return src.hasImage() or src.hasUrls() or super().canInsertFromMimeData(src)
 
@@ -646,8 +643,8 @@ class Prompt(QtWidgets.QPlainTextEdit):
             if paths:
                 self.filesDropped.emit(paths)
                 return
-        # Excel/PowerPoint/OneNote põem texto E um bitmap da seleção: com texto, cola o texto.
-        # Print (Win+Shift+S) e "Copiar imagem" não trazem texto e continuam virando anexo.
+        # Office often provides both text and an image. Prefer its text.
+        # Screenshots and Copy Image usually supply only an image and become attachments.
         if src.hasImage() and not (src.hasText() and src.text().strip()):
             img = QtGui.QImage(src.imageData())
             if not img.isNull():
@@ -668,7 +665,7 @@ class Prompt(QtWidgets.QPlainTextEdit):
         self.dragActive.emit(False)
         super().dropEvent(e)
 
-    # teclado ------------------------------------------------------------------------
+    # Keyboard handling
     def keyPressEvent(self, e):
         k, mods = e.key(), e.modifiers()
         if k in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter) and not (mods & QtCore.Qt.ShiftModifier):
@@ -698,17 +695,15 @@ class Prompt(QtWidgets.QPlainTextEdit):
 
 
 # ---------------------------------------------------------------------------
-# conversa
+# Chat messages
 # ---------------------------------------------------------------------------
 
 _ZWSP = chr(0x200B)
-_SEPS = "/_.-" + chr(92)                           # chr(92) = barra invertida (caminhos do Windows)
+_SEPS = "/_.-" + chr(92)                           # chr(92) is a backslash for Windows paths.
 
 
 def breakable(text):
-    """Só para exibir: pontos de quebra invisíveis (U+200B) depois de barras, _ . - e a cada 20
-    letras de uma palavra enorme, para o QLabel com quebra de linha não cortar caminhos de
-    arquivo na borda do balão."""
+    """Insert invisible line-break opportunities so long paths and words wrap in chat bubbles."""
     out, run = [], 0
     for i, ch in enumerate(text):
         out.append(ch)
@@ -754,7 +749,7 @@ class UserBubble(QtWidgets.QFrame):
             v.addLayout(r)
         self.label = lab = QtWidgets.QLabel(breakable(text))
         lab.setObjectName("ccUserText")
-        lab.setTextFormat(QtCore.Qt.PlainText)            # "<b>" digitado aparece como texto
+        lab.setTextFormat(QtCore.Qt.PlainText)            # Show user-entered markup as literal text.
         lab.setWordWrap(True)
         lab.setFont(TH.ui_font(13))
         lab.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -763,16 +758,16 @@ class UserBubble(QtWidgets.QFrame):
         self.fit(max_w)
 
     def _natural(self):
-        """Largura que o texto e a etiqueta da seleção pedem (medidas com a fonte do QSS, se já polido)."""
+        """Measure the text and selection tag with the current styled font."""
         fm = self.label.fontMetrics()
         text_w = max([fm.horizontalAdvance(ln) for ln in self._text.splitlines()] or [0])
         tags_w = sum(t.sizeHint().width() for t in self._tags) + 4 * max(0, len(self._tags) - 1)
-        return max(text_w, tags_w) + 28                  # margens 12+12, borda e folga
+        return max(text_w, tags_w) + 28                  # Include padding, borders, and a small margin.
 
     def fit(self, max_w=None):
-        """Largura justa ao conteúdo, até max_w (QLabel com wordWrap erra a largura sozinho).
-        A altura também fica fixa: a coluna da conversa perguntaria a altura para a largura dela,
-        não para a do balão, e o texto quebrado em mais linhas sairia cortado embaixo."""
+        """Size a bubble to its content and actual wrapping width so the parent layout does not
+        underestimate its height.
+        """
         if max_w is not None:
             self._max_w = max_w
         w = int(min(self._max_w, max(self._natural(), self._floor)))
@@ -782,7 +777,7 @@ class UserBubble(QtWidgets.QFrame):
             self.setFixedHeight(lay.totalHeightForWidth(w))
 
     def showEvent(self, e):
-        self.fit()                                        # já com a folha de estilo aplicada
+        self.fit()                                        # Measure after applying the stylesheet.
         super().showEvent(e)
 
 
@@ -804,39 +799,42 @@ class TurnHeader(QtWidgets.QWidget):
         h.addWidget(who)
         h.addWidget(m, 1)
         if plan:
-            tag = QtWidgets.QLabel("Planejar")
+            tag = QtWidgets.QLabel(tr('Plan'))
             tag.setObjectName("ccModeTag")
             h.addWidget(tag)
 
 
 TOOL_META = {
-    # MCP do FreeCAD (Claude Code, Codex, Antigravity)
-    "execute_code": ("code", "Executando no FreeCAD"),
-    "execute_code_async": ("code", "Executando em segundo plano"),
-    "get_view": ("eye", "Olhando a peça"),
-    "get_objects": ("layers", "Lendo os objetos"),
-    "get_object": ("layers", "Lendo um objeto"),
-    "list_documents": ("file", "Listando documentos"),
-    "create_document": ("file", "Criando documento"),
-    "create_object": ("box-plus", "Criando objeto"),
-    "edit_object": ("pencil", "Editando objeto"),
-    "delete_object": ("trash", "Removendo objeto"),
-    "run_fem_analysis": ("activity", "Rodando análise de esforço"),
-    "insert_part_from_library": ("box-plus", "Inserindo peça da biblioteca"),
-    # IA local
-    "run_python": ("code", "Executando no FreeCAD"),
-    "get_document": ("layers", "Lendo o documento"),
-    "set_parameter": ("table", "Ajustando medida"),
-    "view_screenshot": ("eye", "Olhando a peça"),
-    "thinking": ("bulb", "Pensando"),
-    "reading": ("cpu", "Preparando o próximo passo"),
-    "describe_image": ("image", "Lendo a imagem"),
+    # FreeCAD MCP tools
+    "execute_code": ("code", tr('Running in FreeCAD')),
+    "execute_python": ("code", tr('Running in FreeCAD')),
+    "execute_python_file": ("code", tr('Running a Python file in FreeCAD')),
+    "get_output_page": ("file", tr('Reading the FreeCAD result')),
+    "execute_code_async": ("code", tr('Running in the background')),
+    "get_view": ("eye", tr('Inspecting the model')),
+    "get_objects": ("layers", tr('Reading objects')),
+    "get_object": ("layers", tr('Reading an object')),
+    "list_documents": ("file", tr('Listing documents')),
+    "create_document": ("file", tr('Creating a document')),
+    "create_object": ("box-plus", tr('Creating an object')),
+    "edit_object": ("pencil", tr('Editing an object')),
+    "delete_object": ("trash", tr('Removing an object')),
+    "run_fem_analysis": ("activity", tr('Running a stress analysis')),
+    "insert_part_from_library": ("box-plus", tr('Inserting a library part')),
+    # Local tools
+    "run_python": ("code", tr('Running in FreeCAD')),
+    "get_document": ("layers", tr('Reading the document')),
+    "set_parameter": ("table", tr('Adjusting a dimension')),
+    "view_screenshot": ("eye", tr('Inspecting the model')),
+    "thinking": ("bulb", tr('Thinking')),
+    "reading": ("cpu", tr('Preparing the next step')),
+    "describe_image": ("image", tr('Reading the image')),
 }
 
 TOOL_TIPS = {
-    "reading": "O modelo local está lendo o pedido. No processador, a primeira resposta pode levar alguns segundos.",
-    "thinking": "O que o modelo pensou antes de agir",
-    "describe_image": "Um modelo de visão descreve a imagem anexada em texto",
+    "reading": tr('The local model is reading the request. On a CPU, the first response may take a few seconds.'),
+    "thinking": tr('The model’s reasoning before taking action'),
+    "describe_image": tr('A vision model is describing the attached image in text'),
 }
 
 
@@ -846,7 +844,7 @@ def tool_label(name):
 
 
 def describe_tool(name, inp):
-    """-> (ícone, título, tooltip, dica, texto de entrada)"""
+    """Return (icon, title, tooltip, hint, input_text)."""
     short, inp = name.split("__")[-1], inp if isinstance(inp, dict) else {}
     ic, label = TOOL_META.get(short, ("wrench", short.replace("_", " ")))
     title, hint, detail = label, "", ""
@@ -857,7 +855,7 @@ def describe_tool(name, inp):
         resumo = str(inp.get("resumo") or "").strip()
         if first.startswith("#"):
             title = first.lstrip("#").strip().rstrip(".")[:70] or label
-        elif resumo and resumo != "código escrito na resposta":
+        elif resumo and resumo != tr('code written in the response'):
             title = (resumo[:1].upper() + resumo[1:]).rstrip(".")[:70]
         detail = code
     elif short == "set_parameter":
@@ -875,8 +873,7 @@ def describe_tool(name, inp):
 
 
 class TextView(QtWidgets.QPlainTextEdit):
-    """Caixa de código/texto só de leitura, da altura do conteúdo até max_lines (depois rola).
-    A altura é refeita quando a largura muda: o texto quebra em mais ou menos linhas."""
+    """Resize a read-only text view up to max_lines, then let it scroll."""
 
     def __init__(self, text, max_lines, obj="ccCode", error=False, parent=None):
         super().__init__(parent)
@@ -893,7 +890,7 @@ class TextView(QtWidgets.QPlainTextEdit):
         self.fit()
 
     def line_count(self):
-        """Linhas na tela, contadas com a largura atual (o layout do QPlainTextEdit é preguiçoso)."""
+        """Update the lazy text layout and count lines at the current width."""
         doc = self.document()
         width = self.viewport().width() - 2 * doc.documentMargin()
         if width <= 0:
@@ -918,7 +915,7 @@ class TextView(QtWidgets.QPlainTextEdit):
         n = self.line_count()
         shown = min(self.max_lines, n)
         m = self.contentsMargins()
-        # +2: o QPlainTextEdit só esconde a rolagem se a última linha couber com folga
+        # Allow extra height so the last line does not trigger a scrollbar.
         self.setFixedHeight(math.ceil(shown * QtGui.QFontMetricsF(self.font()).lineSpacing())
                             + int(2 * self.document().documentMargin()) + m.top() + m.bottom() + 2)
         self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded if n > self.max_lines
@@ -983,7 +980,7 @@ class StepRow(QtWidgets.QWidget):
         if self.state == "run":
             self.status.setPixmap(I.rotated("loader", T["brand"], 14, angle))
 
-    def append_detail(self, chunk):          # raciocínio em streaming
+    def append_detail(self, chunk):          # Streaming reasoning
         self._in += chunk
         if self.expanded():
             self._rebuild()
@@ -1032,27 +1029,29 @@ class StepRow(QtWidgets.QWidget):
             lay.addWidget(text_view(self._in or "…", 12, "ccThinking"))
         else:
             if self._in:
-                lay.addWidget(caption("ENTRADA"))
+                lay.addWidget(caption(tr('INPUT')))
                 lay.addWidget(text_view(self._in, 10))
             if self._out or self.state == "err":
-                lay.addWidget(caption("ERRO" if self.state == "err" else "SAÍDA"))
-                lay.addWidget(text_view(self._out or "(sem detalhes)", 6, error=self.state == "err"))
+                lay.addWidget(caption(tr('ERROR') if self.state == "err" else tr('OUTPUT')))
+                lay.addWidget(text_view(self._out or tr('(no details)'), 6, error=self.state == "err"))
             if not (self._in or self._out or self.state == "err"):
-                lay.addWidget(caption("SEM DETALHES"))
+                lay.addWidget(caption(tr('NO DETAILS')))
         self._body = b
         self.layout().addWidget(b)
         b.setVisible(vis)
 
 
 class StepsGroup(QtWidgets.QFrame):
-    """Passos consecutivos de um turno. Aberto enquanto roda; recolhe sozinho ao fechar."""
+    """Group consecutive tool steps. Keep the group open while running and collapse it on
+    completion.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("ccSteps")
         self.setAttribute(QtCore.Qt.WA_StyledBackground)
         self.rows, self.errors, self.t0 = {}, 0, time.time()
-        self.done, self._angle, self._current, self._total = False, 0, "Trabalhando", ""
+        self.done, self._angle, self._current, self._total = False, 0, tr('Working'), ""
         self.interrupted = False
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(1, 1, 1, 1)
@@ -1112,24 +1111,24 @@ class StepsGroup(QtWidgets.QFrame):
         self.st.setPixmap(I.rotated("loader", T["brand"], 14, self._angle))
         for r in self.rows.values():
             r.spin(self._angle)
-        if self._angle == 0:                          # texto do tempo ~1x por segundo
+        if self._angle == 0:                          # Update the elapsed-time label about once per second.
             self._refresh()
 
     def _refresh(self):
         n, el = len(self.rows), fmt_secs(time.time() - self.t0)
         if not self.done:
             self.title.setText(self._current.rstrip("…") + "…")
-            self.meta.setText(f"passo {max(n, 1)} · {el}")
+            self.meta.setText(tr('Step {0} · {1}', max(n, 1), el))
             self.head.setAccessibleName(self.title.text())
             return
         ok = not self.errors
-        steps = f"{n} {'passo' if n == 1 else 'passos'}"
+        steps = f"{n} {tr('step') if n == 1 else tr('steps')}"
         if not ok:
             self.st.setPixmap(I.pixmap("alert", T["warn"], 14))
-            self.title.setText(f"{steps} · {self.errors} com erro")
-        elif self.interrupted:                        # parado pelo usuário: não parece sucesso
+            self.title.setText(tr('{0} · {1} failed', steps, self.errors))
+        elif self.interrupted:                        # Use a distinct status when the user stopped the turn.
             self.st.setPixmap(I.pixmap("stop-circle", T["text3"], 14))
-            self.title.setText(f"{steps} · interrompido")
+            self.title.setText(tr('{0} · stopped', steps))
         else:
             self.st.setPixmap(I.pixmap("check-circle", T["success"], 14))
             self.title.setText(steps)
@@ -1154,17 +1153,19 @@ class StepsGroup(QtWidgets.QFrame):
         for r in self.rows.values():
             if r.state == "run":
                 r.finish(interrupted=True)
-        if not self.errors:                           # com erro fica aberto para o usuário ver
+        if not self.errors:                           # Leave failed steps expanded.
             self.set_expanded(False)
         self._refresh()
 
 
 # ---------------------------------------------------------------------------
-# resposta em markdown
+# Markdown answers
 # ---------------------------------------------------------------------------
 
 def open_link(url):
-    """Abre um link da resposta no app padrão. Relativo => pasta do documento ativo (ou a pessoal)."""
+    """Open a response link in its default application. Resolve relative paths against the
+    active document's folder or the user's home.
+    """
     url = QtCore.QUrl(url)
     if url.isRelative() and not url.scheme():
         base = os.path.expanduser("~")
@@ -1176,7 +1177,7 @@ def open_link(url):
         except Exception:
             pass
         path = url.path()
-        if not path:                                   # só "#âncora": nada para abrir
+        if not path:                                   # Skip opening an anchor on its own.
             return
         url = QtCore.QUrl.fromLocalFile(os.path.join(base, path))
     QtGui.QDesktopServices.openUrl(url)
@@ -1186,7 +1187,7 @@ class AnswerView(QtWidgets.QTextBrowser):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("ccAnswer")
-        # links abrem fora; sem isso um link relativo ("peca.stl") ou file: troca a resposta inteira
+        # Open external links outside the response widget.
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
         self.anchorClicked.connect(open_link)
@@ -1205,9 +1206,9 @@ class AnswerView(QtWidgets.QTextBrowser):
     def add_text(self, chunk):
         self.source_md += chunk
         if not self._timer.isActive():
-            self._timer.start(60)                     # no máx. 1 re-render a cada 60 ms
+            self._timer.start(60)                     # Render at most once per 60 ms.
 
-    def render(self):                                 # chamado também no fim do turno (flush)
+    def render(self):                                 # Flush remaining content at the end of the turn.
         self._timer.stop()
         doc = self.document()
         doc.setDefaultFont(TH.ui_font(13))
@@ -1229,12 +1230,12 @@ class AnswerView(QtWidgets.QTextBrowser):
         self._fit()
 
     def wheelEvent(self, e):
-        e.ignore()                                    # a rolagem é da conversa
+        e.ignore()                                    # The conversation owns the scrollbar.
 
 
 def style_markdown(doc):
     f = doc.defaultFont()
-    # tamanhos em px, como o resto do painel (pt só bate com px a 96 dpi; no macOS o código encolheria)
+    # Use pixel sizes to match the rest of the panel across DPI settings.
     base = f.pixelSize() if f.pixelSize() > 0 else f.pointSizeF() * 4 / 3
     doc.setIndentWidth(16)
     doc.setDocumentMargin(0)
@@ -1253,8 +1254,8 @@ def style_markdown(doc):
                                        or nxt.blockFormat().nonBreakableLines())
         nbf = QtGui.QTextBlockFormat(bf)
         if bf.headingLevel():
-            # o markdown marca FontSizeAdjustment (xx-large); com ele presente o tamanho em px é
-            # ignorado, então a propriedade sai de cada trecho do título
+            # Markdown's FontSizeAdjustment overrides the explicit pixel size.
+            # Remove it from each heading fragment.
             px = round(base * scale.get(bf.headingLevel(), 1.0))
             frs, it = [], b.begin()
             while not it.atEnd():
@@ -1275,10 +1276,10 @@ def style_markdown(doc):
             nbf.setBottomMargin(4)
         elif is_code:
             nbf.setBackground(QtGui.QColor(T["code_bg"]))
-            nbf.setNonBreakableLines(False)                                  # quebra, não alarga o dock
+            nbf.setNonBreakableLines(False)                                  # Wrap long text without widening the dock.
             nbf.setLeftMargin(0)
             nbf.setTopMargin(6 if not prev_code else 0)
-            nbf.setBottomMargin(6 if not next_code else 0)                  # margem só nas pontas
+            nbf.setBottomMargin(6 if not next_code else 0)                  # Add horizontal spacing only at the ends.
             cf = QtGui.QTextCharFormat(mono)
             cf.setForeground(QtGui.QColor(T["code_text"]))
             cur.mergeCharFormat(cf)
@@ -1304,7 +1305,7 @@ def style_markdown(doc):
         if t is not None:
             tables[t.firstPosition()] = t
         prev_code, first, b = is_code, False, nxt
-    for pos, n, kind in ranges:                        # depois do laço (fragmentos se re-dividem)
+    for pos, n, kind in ranges:                        # Apply changes after iteration because fragments may split.
         c = QtGui.QTextCursor(doc)
         c.setPosition(pos)
         c.setPosition(pos + n, QtGui.QTextCursor.KeepAnchor)
@@ -1317,7 +1318,7 @@ def style_markdown(doc):
             cf.setBackground(QtGui.QColor(T["code_inline"]))
             cf.setForeground(QtGui.QColor(T["code_accent"]))
         c.mergeCharFormat(cf)
-    for t in tables.values():                          # só linhas horizontais
+    for t in tables.values():                          # Hide vertical grid lines.
         tf = t.format()
         tf.setBorder(0)
         tf.setCellSpacing(0)
@@ -1337,7 +1338,7 @@ def style_markdown(doc):
 
 
 # ---------------------------------------------------------------------------
-# miniaturas, visualizador, rodapé, avisos na conversa
+# Previews, viewer, footer, and callouts
 # ---------------------------------------------------------------------------
 
 class ImageThumb(QtWidgets.QWidget):
@@ -1350,30 +1351,30 @@ class ImageThumb(QtWidgets.QWidget):
         self.pic = ClickLabel()
         self.pic.setObjectName("ccThumb")
         self.pic.setCursor(QtCore.Qt.PointingHandCursor)
-        self.pic.setToolTip("Clique para ampliar")
+        self.pic.setToolTip(tr('Click to enlarge'))
         self.pic.clicked.connect(self.open_viewer)
-        cap = QtWidgets.QLabel("Vista capturada pelo agente · clique para ampliar")
+        cap = QtWidgets.QLabel(tr('View captured by the agent · click to enlarge'))
         cap.setObjectName("ccThumbCaption")
         cap.setWordWrap(True)
         v.addWidget(self.pic, 0, QtCore.Qt.AlignLeft)
         v.addWidget(cap)
         self.set_image(data)
 
-    def set_image(self, data):                         # bytes (get_view) ou caminho
+    def set_image(self, data):                         # Image data or a file path
         self.pix = QtGui.QPixmap()
         if isinstance(data, str):
             self.pix.load(data)
         else:
             self.pix.loadFromData(bytes(data))
         if self.pix.isNull():
-            self.pic.setText("(imagem indisponível)")
+            self.pic.setText(tr('(image unavailable)'))
             return
         self.pic.setPixmap(rounded(self.pix, self.w, radius=8))
 
     def open_viewer(self):
         if not self.pix.isNull():
             dlg = ImageViewer(self.pix, self.window())
-            try:                                       # filha da janela: sem isto vivia até fechar o FreeCAD
+            try:                                       # Release the dialog after closing it.
                 dlg.exec()
             finally:
                 dlg.deleteLater()
@@ -1383,7 +1384,7 @@ class ImageViewer(QtWidgets.QDialog):
     def __init__(self, pix, parent=None):
         super().__init__(parent)
         self.setObjectName("ccViewer")
-        self.setWindowTitle("Chat CAD — vista")
+        self.setWindowTitle(tr('Chat CAD — View'))
         self.setStyleSheet(TH.load_qss())
         self.setFont(TH.ui_font(13))
         screen = (parent.screen() if parent is not None else None) or QtWidgets.QApplication.primaryScreen()
@@ -1391,7 +1392,7 @@ class ImageViewer(QtWidgets.QDialog):
         dpr = self.devicePixelRatioF()
         pm = pix.scaled(int(geo.width() * 0.85 * dpr), int(geo.height() * 0.85 * dpr),
                         QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
-        if pm.width() > pix.width():                   # não amplia além do tamanho real
+        if pm.width() > pix.width():                   # Keep the image at or below its original size.
             pm = QtGui.QPixmap(pix)
         pm.setDevicePixelRatio(dpr)
         lab = QtWidgets.QLabel()
@@ -1402,7 +1403,7 @@ class ImageViewer(QtWidgets.QDialog):
         lay.addWidget(lab)
 
     def mouseReleaseEvent(self, e):
-        self.accept()                                  # Esc fecha (padrão do QDialog)
+        self.accept()                                  # Escape closes a QDialog by default.
 
 
 class TurnFooter(QtWidgets.QWidget):
@@ -1416,9 +1417,9 @@ class TurnFooter(QtWidgets.QWidget):
         lab.setObjectName("ccFooter")
         h.addWidget(lab, 1)
         self.buttons = []
-        for name, tip, slot in (("copy", "Copiar resposta", on_copy),
-                                ("table", "Abrir a planilha Parametros", on_params),
-                                ("restore", "Desfazer: voltar ao backup de antes deste pedido", on_restore)):
+        for name, tip, slot in (("copy", tr('Copy response'), on_copy),
+                                ("table", tr('Open the Parametros spreadsheet'), on_params),
+                                ("restore", tr('Undo: restore the backup from before this request'), on_restore)):
             if slot:
                 b = tool_btn("ccMiniBtn", name, tip, 14)
                 b.clicked.connect(slot)
@@ -1427,7 +1428,7 @@ class TurnFooter(QtWidgets.QWidget):
 
 
 class Callout(QtWidgets.QFrame):
-    def __init__(self, kind, text, actions=(), parent=None):     # actions: [(rótulo, slot)]
+    def __init__(self, kind, text, actions=(), parent=None):     # Actions are (label, slot) pairs.
         super().__init__(parent)
         self.setObjectName("ccCallout")
         self.setAttribute(QtCore.Qt.WA_StyledBackground)

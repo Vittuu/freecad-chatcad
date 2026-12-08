@@ -1,9 +1,11 @@
-"""Janela de configurações da IA local (Ollama ou servidor compatível com OpenAI)."""
+"""Local AI settings for Ollama and OpenAI-compatible servers."""
 
 try:
     from PySide import QtCore, QtGui, QtWidgets
-except ImportError:                       # testes fora do FreeCAD
+except ImportError:                       # Tests outside FreeCAD
     from PySide6 import QtCore, QtGui, QtWidgets
+
+from chatcad_i18n import tr
 
 import chatcad_icons as I
 import chatcad_llm as L
@@ -11,15 +13,15 @@ import chatcad_theme as TH
 from chatcad_local import Catalog, _base, _is_loopback
 from chatcad_theme import T, set_prop
 
-BACKENDS = [("Ollama", "ollama"), ("Compatível com OpenAI (LM Studio, llama.cpp…)", "openai")]
+BACKENDS = [("Ollama", "ollama"), (tr('OpenAI-compatible (LM Studio, llama.cpp, etc.)'), "openai")]
 DEFAULT_URLS = {"ollama": "http://127.0.0.1:11434", "openai": "http://127.0.0.1:1234/v1"}
-THINK = [("Desligado (mais rápido)", "off"), ("Só no modo Planejar", "auto"), ("Sempre", "on")]
-KEEP = [("30 minutos (respostas seguintes mais rápidas)", "30m"), ("5 minutos", "5m"),
-        ("1 hora", "1h")]
+THINK = [(tr('Off (fastest)'), "off"), (tr('Only in Plan mode'), "auto"), (tr('Always'), "on")]
+KEEP = [(tr('30 minutes (faster follow-up responses)'), "30m"), (tr('5 minutes'), "5m"),
+        (tr('1 hour'), "1h")]
 
 
 class Combo(QtWidgets.QComboBox):
-    """QComboBox com a seta pintada (o QSS esconde ::down-arrow; sem a folha do FreeCAD não haveria seta)."""
+    """Draw the combo arrow because the stylesheet hides the native one."""
 
     def paintEvent(self, e):
         super().paintEvent(e)
@@ -30,14 +32,12 @@ class Combo(QtWidgets.QComboBox):
 
 
 def privacy_note(base_url):
-    """Só promete "nada sai da máquina" com o servidor no próprio computador (loopback)."""
+    """Describe data as local only when the URL uses loopback."""
     url = _base({"base_url": base_url or ""})
     if _is_loopback(url):
-        return ("Os modelos rodam no seu computador: nada sai da máquina. No processador (sem placa de "
-                "vídeo), conte com 1 a 2 minutos por passo.")
+        return (tr('Models run on this computer. No data leaves it. On a CPU without a graphics card, allow one to two minutes per step.'))
     host = QtCore.QUrl(url).host() or url
-    return (f"Atenção: o servidor {host} não é este computador. Os pedidos, os dados do documento "
-            "(nomes, parâmetros) e as imagens vão para ele.")
+    return (tr('The server at {0} is on another computer. Requests, document data (names and parameters), and images are sent to it.', host))
 
 
 def _section(text):
@@ -62,8 +62,7 @@ def _form():
 
 
 class LocalSettingsDialog(QtWidgets.QDialog):
-    """Edita as preferências de User parameter:Plugins/ChatCAD/Local. "Testar conexão" roda o
-    mesmo Catalog do painel e mostra o resultado na própria janela."""
+    """Edit local provider preferences and use the panel's Catalog to test the connection."""
 
     LABEL_W = 132
 
@@ -73,13 +72,13 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         self.prov = prov
         self.setObjectName("ccSettings")
         self.setAttribute(QtCore.Qt.WA_StyledBackground)
-        self.setStyleSheet(TH.load_qss())          # filho da janela principal: não herda a folha do dock
+        self.setStyleSheet(TH.load_qss())          # The dialog is parented to the main window and needs its own stylesheet.
         self.setFont(TH.ui_font(13))
-        self.setWindowTitle("Chat CAD — IA local")
+        self.setWindowTitle(tr('Chat CAD — Local AI'))
         self.setMinimumWidth(540)
         cfg = prov.settings()
 
-        # cabeçalho ------------------------------------------------------------------
+        # Header
         head = QtWidgets.QHBoxLayout()
         head.setSpacing(10)
         tile = QtWidgets.QLabel()
@@ -88,7 +87,7 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         tile.setPixmap(I.pixmap("cpu", T["brand"], 16))
         col = QtWidgets.QVBoxLayout()
         col.setSpacing(2)
-        title = QtWidgets.QLabel("IA local")
+        title = QtWidgets.QLabel(tr('Local AI'))
         title.setObjectName("ccDlgTitle")
         self.privacy = hint = QtWidgets.QLabel(privacy_note(cfg["base_url"]))
         hint.setObjectName("ccHint")
@@ -98,27 +97,27 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         head.addWidget(tile, 0, QtCore.Qt.AlignTop)
         head.addLayout(col, 1)
 
-        # servidor ---------------------------------------------------------------------
+        # Server
         server = _form()
         self.backend = Combo()
         for label, key in BACKENDS:
             self.backend.addItem(label, key)
         self.backend.setCurrentIndex(max(0, self.backend.findData(cfg["backend"])))
         self.backend.currentIndexChanged.connect(self._backend_changed)
-        server.addRow(self._label("Servidor"), self.backend)
+        server.addRow(self._label(tr('Server')), self.backend)
 
         self.url = QtWidgets.QLineEdit(cfg["base_url"])
         self.url.setPlaceholderText(DEFAULT_URLS["ollama"])
         self.url.textChanged.connect(self._sync_privacy)
-        server.addRow(self._label("Endereço"), self.url)
+        server.addRow(self._label(tr('Address')), self.url)
 
         self.key = QtWidgets.QLineEdit(cfg["api_key"])
         self.key.setEchoMode(QtWidgets.QLineEdit.Password)
-        self.key.setPlaceholderText("opcional (só se o servidor pedir)")
-        self.key_label = self._label("Chave")
+        self.key.setPlaceholderText(tr('Optional (only if the server requires it)'))
+        self.key_label = self._label(tr('API key'))
         server.addRow(self.key_label, self.key)
 
-        self.test_btn = QtWidgets.QPushButton("Testar conexão")
+        self.test_btn = QtWidgets.QPushButton(tr('Test connection'))
         self.test_btn.setObjectName("ccBtn")
         self.test_btn.setCursor(QtCore.Qt.PointingHandCursor)
         self.test_btn.setIcon(I.icon("refresh", T["text2"], 14))
@@ -138,14 +137,13 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         test_row.addWidget(self.test_out, 1)
         server.addRow(self._label(""), test_row)
 
-        # modelo -----------------------------------------------------------------------
+        # Model
         model = _form()
         self.vision = Combo()
-        self.vision.setToolTip("Quando o modelo principal não vê imagens, este modelo descreve as imagens "
-                               "anexadas em texto antes (ex.: gemma3:4b).")
-        model.addRow(self._label("Modelo de visão"), self.vision)
+        self.vision.setToolTip(tr('If the main model cannot process images, this model describes attached images as text (for example, gemma3:4b).'))
+        model.addRow(self._label(tr('Vision model')), self.vision)
 
-        self.openai_vision = QtWidgets.QCheckBox("O modelo escolhido vê imagens")
+        self.openai_vision = QtWidgets.QCheckBox(tr('The selected model supports images'))
         self.openai_vision.setChecked(bool(cfg["openai_vision"]))
         model.addRow(self._label(""), self.openai_vision)
 
@@ -153,26 +151,25 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         for label, key in THINK:
             self.think.addItem(label, key)
         self.think.setCurrentIndex(max(0, self.think.findData(cfg["think"])))
-        self.think.setToolTip("Raciocínio deixa o modelo mais cuidadoso, mas no processador do notebook "
-                              "pode levar minutos por passo.")
-        model.addRow(self._label("Raciocínio"), self.think)
+        self.think.setToolTip(tr('Reasoning makes the model more deliberate, but can take several minutes per step on a laptop CPU.'))
+        model.addRow(self._label(tr('Reasoning')), self.think)
 
         self.ctx = Combo()
         for n in (4096, 8192, 16384, 32768):
             self.ctx.addItem(f"{n // 1024}k tokens", n)
         self.ctx.setCurrentIndex(max(0, self.ctx.findData(int(cfg["num_ctx"]))))
-        self.ctx.setToolTip("Memória de conversa do modelo. 8k é o equilíbrio no CPU; mais contexto usa mais RAM.")
-        model.addRow(self._label("Contexto"), self.ctx)
+        self.ctx.setToolTip(tr('The model’s conversation context. 8K is a good balance for CPU use. Larger contexts require more RAM.'))
+        model.addRow(self._label(tr('Context')), self.ctx)
 
         self.steps = QtWidgets.QSpinBox()
-        self.steps.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)    # setas nativas destoam do tema
-        self.steps.setToolTip("Digite de 2 a 30 (ou use a roda do mouse / setas do teclado).")
+        self.steps.setButtonSymbols(QtWidgets.QAbstractSpinBox.NoButtons)    # Hide native spinbox arrows to match the theme.
+        self.steps.setToolTip(tr('Enter a number from 2 to 30, or use the mouse wheel or arrow keys.'))
         self.steps.setRange(2, 30)
         self.steps.setValue(int(cfg["max_steps"]))
-        self.steps.setSuffix(" passos por pedido")
-        model.addRow(self._label("Limite"), self.steps)
+        self.steps.setSuffix(tr(' steps per request'))
+        model.addRow(self._label(tr('Limit')), self.steps)
 
-        # memória e segurança ------------------------------------------------------------
+        # Memory and safety
         mem = _form()
         self.keep = Combo()
         for label, key in KEEP:
@@ -182,29 +179,28 @@ class LocalSettingsDialog(QtWidgets.QDialog):
             self.keep.addItem(str(cfg["keep_alive"]), cfg["keep_alive"])
             idx = self.keep.count() - 1
         self.keep.setCurrentIndex(idx)
-        mem.addRow(self._label("Manter na memória"), self.keep)
+        mem.addRow(self._label(tr('Keep loaded')), self.keep)
 
-        self.unload = QtWidgets.QCheckBox("Liberar a memória ao terminar cada resposta")
+        self.unload = QtWidgets.QCheckBox(tr('Unload the model after each response'))
         self.unload.setChecked(bool(cfg["unload_after"]))
-        self.unload.setToolTip("Devolve a RAM ao sistema entre respostas. O próximo pedido demora mais "
-                               "para começar (o modelo é carregado de novo).")
+        self.unload.setToolTip(tr('This frees RAM between responses. The next request takes longer because the model must reload.'))
         mem.addRow(self._label(""), self.unload)
 
-        self.backup = QtWidgets.QCheckBox("Fazer backup do arquivo antes de cada mudança")
+        self.backup = QtWidgets.QCheckBox(tr('Back up the file before each change'))
         self.backup.setChecked(bool(cfg["backup"]))
-        self.autosave = QtWidgets.QCheckBox("Salvar o documento ao fim de cada resposta")
+        self.autosave = QtWidgets.QCheckBox(tr('Save the document after each response'))
         self.autosave.setChecked(bool(cfg["autosave"]))
-        mem.addRow(self._label("Segurança"), self.backup)
+        mem.addRow(self._label(tr('Safety')), self.backup)
         mem.addRow(self._label(""), self.autosave)
 
-        # botões -------------------------------------------------------------------------
+        # Dialog actions
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Save | QtWidgets.QDialogButtonBox.Cancel)
         save = buttons.button(QtWidgets.QDialogButtonBox.Save)
-        save.setText("Salvar")
+        save.setText(tr('Save'))
         save.setObjectName("ccPrimary")
         save.setCursor(QtCore.Qt.PointingHandCursor)
         cancel = buttons.button(QtWidgets.QDialogButtonBox.Cancel)
-        cancel.setText("Cancelar")
+        cancel.setText(tr('Cancel'))
         cancel.setObjectName("ccSecondary")
         cancel.setCursor(QtCore.Qt.PointingHandCursor)
         buttons.accepted.connect(self._save)
@@ -215,7 +211,7 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         lay.setSpacing(10)
         lay.addLayout(head)
         lay.addSpacing(4)
-        for name, form in (("Servidor", server), ("Modelo", model), ("Memória e segurança", mem)):
+        for name, form in ((tr('Server'), server), (tr('Model'), model), (tr('Memory and safety'), mem)):
             lay.addWidget(_hair())
             lay.addWidget(_section(name))
             lay.addLayout(form)
@@ -227,7 +223,7 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         self._catalog = None
         self._fill_vision(cfg)
         self._backend_changed(initial=True)
-        # ao abrir, o foco fica na janela (anel de foco só navegando com Tab)
+        # Focus the window initially. Focus rings appear during keyboard navigation.
         self.setFocusPolicy(QtCore.Qt.StrongFocus)
 
     def showEvent(self, e):
@@ -243,8 +239,8 @@ class LocalSettingsDialog(QtWidgets.QDialog):
     # ----------------------------------------------------------------------------
     def _fill_vision(self, cfg, catalog=None):
         self.vision.clear()
-        self.vision.addItem("Automático (usa um modelo de visão instalado)", "auto")
-        self.vision.addItem("Nenhum", "")
+        self.vision.addItem(tr('Automatic (use an installed vision model)'), "auto")
+        self.vision.addItem(tr('None'), "")
         for info in (self.prov.catalog() if catalog is None else catalog):
             if info.get("vision"):
                 self.vision.addItem(info["name"], info["name"])
@@ -263,7 +259,7 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         if not initial:
             self.url.setText(DEFAULT_URLS[key])
         self.url.setPlaceholderText(DEFAULT_URLS[key])
-        self._server_form.setRowVisible(self.key, not ollama)          # some a linha inteira, sem buraco
+        self._server_form.setRowVisible(self.key, not ollama)          # Hide the entire row without leaving a gap.
         self._model_form.setRowVisible(self.openai_vision, not ollama)
         for w in (self.vision, self.keep, self.unload):
             w.setEnabled(ollama)
@@ -285,18 +281,18 @@ class LocalSettingsDialog(QtWidgets.QDialog):
         }
 
     def _test(self):
-        """Testa com os valores da tela (sem salvar), usando um provedor temporário em memória."""
+        """Test unsaved settings with a temporary provider."""
         from chatcad_local import LocalProvider, Settings
         tmp = LocalProvider(Settings(dict(self.prov.settings(), **self._values())))
         self._catalog = Catalog(tmp, self)
         self._catalog.ready.connect(self._tested)
         self.test_btn.setEnabled(False)
-        self.show_result("", "Testando…")
+        self.show_result("", tr('Testing…'))
         self._tmp = tmp
         self._catalog.refresh()
 
     def show_result(self, state, msg):
-        """state: "" (neutro) | ok | error."""
+        """Show a neutral, successful, or failed test result."""
         set_prop(self.test_out, "state", state)
         self.test_out.setText(msg)
         if state:
@@ -314,21 +310,20 @@ class LocalSettingsDialog(QtWidgets.QDialog):
 
     def _tested(self, ok, msg):
         self.test_btn.setEnabled(True)
-        self.test_out.setToolTip("" if ok else msg)              # o erro técnico fica na dica
+        self.test_out.setToolTip("" if ok else msg)              # Put the technical error in the tooltip.
         if ok:
             names = [i["name"] for i in L.rank_models(self._tmp.catalog())][:4]
             msg += (": " + ", ".join(names)) if names else ""
-        elif "não respondeu" in msg:
-            msg = (f"Não consegui falar com {self._tmp.settings()['base_url']}. Confira se o servidor "
-                   "está aberto e se o endereço está certo.")
+        elif tr('did not respond') in msg:
+            msg = (tr('Could not connect to {0}. Check that the server is running and its address is correct.', self._tmp.settings()['base_url']))
         self.show_result("ok" if ok else "error", msg)
-        if ok:                                                   # modelos de visão do servidor testado
+        if ok:                                                   # Vision models from the tested server
             vision = self.vision.currentData()
             self._fill_vision(dict(self._tmp.settings(), vision_model=vision), self._tmp.catalog())
 
     def _save(self):
         values = self._values()
         if self._catalog is not None and getattr(self, "_tmp", None) is not None:
-            values["catalog"] = self._tmp.settings()["catalog"]     # aproveita a lista testada
+            values["catalog"] = self._tmp.settings()["catalog"]     # Reuse the tested model list.
         self.prov.store.save(**values)
         self.accept()

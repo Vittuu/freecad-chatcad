@@ -1,7 +1,8 @@
-"""Painel lateral do Chat CAD (dock à esquerda do FreeCAD).
+"""Chat CAD's dock panel. Widgets, theme, and icons are kept in separate modules. Apply the
+stylesheet once to the dock in install().
+"""
 
-Peças visuais em chatcad_widgets, cores em chatcad_theme (tokens) + chatcad.qss, ícones em
-chatcad_icons. A folha de estilo é aplicada uma vez só, no QDockWidget (ver install())."""
+from chatcad_i18n import LANGUAGES, PREFS, language, preferred_language, tr
 
 import html
 import os
@@ -13,8 +14,8 @@ import FreeCAD as App
 import FreeCADGui as Gui
 
 try:
-    from PySide import QtCore, QtGui, QtWidgets          # shim do FreeCAD
-except ImportError:                                       # testes offscreen fora do FreeCAD
+    from PySide import QtCore, QtGui, QtWidgets          # FreeCAD compatibility shim
+except ImportError:                                       # Offscreen tests outside FreeCAD
     from PySide6 import QtCore, QtGui, QtWidgets
 
 import chatcad_icons as I
@@ -27,14 +28,13 @@ from chatcad_widgets import (IMG_EXT, PLACEHOLDER, QUICK_ACTIONS, TOOL_META, WOR
                              MenuButton, PillButton, Prompt, SendButton, StepsGroup, TurnFooter,
                              TurnHeader, UserBubble, WorkflowCard, describe_tool, menu_section)
 
-PREFS = "User parameter:Plugins/ChatCAD"
 DOCK_NAME = "ChatCAD"
-NARROW = 360            # abaixo disso (px) os seletores encolhem
+NARROW = 360            # Collapse selector labels below this width in pixels.
 
-# rótulos dos passos (MCP do FreeCAD + IA local); ícones e títulos ficam em chatcad_widgets.TOOL_META
+# Labels for MCP and local tools come from chatcad_widgets.TOOL_META.
 TOOL_LABELS = {k: v[1] for k, v in TOOL_META.items()}
 
-# passos internos dos agentes (procurar/ler a definição das ferramentas): não poluem o chat
+# Hide internal tool discovery steps from the chat.
 HIDDEN_TOOLS = {"ToolSearch", "view_file", "list_mcp_resources", "list_mcp_resource_templates"}
 
 __all__ = ["ChatPanel", "install", "IMG_EXT", "TOOL_LABELS", "HIDDEN_TOOLS"]
@@ -50,8 +50,9 @@ def _is_local(prov):
 
 
 def _local_host(prov):
-    """None se o servidor da IA local é este computador (loopback); senão o host que recebe os pedidos.
-    Na dúvida (configuração ilegível) não promete nada: devolve "?"."""
+    """Return None for a loopback server, its hostname for a remote server, or "?" on invalid
+    configuration.
+    """
     from chatcad_local import _base, _is_loopback
     try:
         url = _base(prov.settings())
@@ -61,7 +62,7 @@ def _local_host(prov):
 
 
 # ---------------------------------------------------------------------------
-# painel principal
+# Main panel
 # ---------------------------------------------------------------------------
 
 class ChatPanel(QtWidgets.QWidget):
@@ -83,7 +84,7 @@ class ChatPanel(QtWidgets.QWidget):
         self.auth = AuthCheck(self)
         self.auth.finished.connect(self._on_auth)
 
-        # estado da conversa
+        # Conversation state
         self._answer = self._group = self._thumb = self._think = None
         self._answers, self._bubbles = [], []
         self._turns = 0
@@ -95,15 +96,15 @@ class ChatPanel(QtWidgets.QWidget):
         self._stats_mark = 0
         self._model = ""
         self._labels = {}
-        self._online = None              # None = verificando
+        self._online = None              # None while checking
         self._auth_msg = ""
         self._local_catalog = None
-        self._exe_cache = {}             # provedor -> caminho do CLI (o menu de modelos não procura de novo)
+        self._exe_cache = {}             # Cache provider executable lookups for the model menu.
         self._busy_state = False
-        self._send_when_idle = False     # Enter (True) ou "Tentar de novo" (o pedido) enquanto o CLI fecha
+        self._send_when_idle = False     # Queue Enter (True) or a retry request while the CLI exits.
         self.mode = "agent"
 
-        # barra de título: install() a coloca como titleBarWidget do dock
+        # install() sets this as the dock's title bar widget.
         self.title = DockTitleBar()
         self.title.newChat.connect(self.new_chat)
         self.title.gear_btn.clicked.connect(self._open_settings)
@@ -129,7 +130,7 @@ class ChatPanel(QtWidgets.QWidget):
         self.sel_timer.start(400)
         self._apply_provider(App.ParamGet(PREFS).GetString("Provider", "claude"), initial=True)
 
-    # --- construção --------------------------------------------------------
+    # Panel construction
 
     def build_more_menu(self):
         m = TH.popup_menu(self.title.more_btn)
@@ -145,20 +146,37 @@ class ChatPanel(QtWidgets.QWidget):
             a.triggered.connect(slot)
             return a
 
-        add("new-chat", "Nova conversa", self.new_chat)
-        add("refresh", "Verificar conexão", self._recheck)
+        add("new-chat", tr('New chat'), self.new_chat)
+        add("refresh", tr('Check connection'), self._recheck)
         if any(_is_local(p) for p in PROVIDERS):
-            add("cpu", "Atualizar modelos locais", self._refresh_local_models)
+            add("cpu", tr('Refresh local models'), self._refresh_local_models)
         if _is_local(self.runner.prov):
-            add("settings", "Configurar a IA local…", self._open_settings)
+            add("settings", tr('Local AI settings…'), self._open_settings)
+        self._add_language_menu(m)
         m.addSeparator()
-        add("folder", "Abrir pasta de anexos", self._open_attachments_dir)
-        add("file-text", "Abrir log do último pedido", self._open_log, os.path.exists(self._log_path()))
+        add("folder", tr('Open attachments folder'), self._open_attachments_dir)
+        add("file-text", tr('Open last request log'), self._open_log, os.path.exists(self._log_path()))
         dock = self.title.dock
         if dock is not None:
             m.addSeparator()
-            add("undock", "Encaixar de novo" if dock.isFloating() else "Desencaixar o painel",
+            add("undock", tr('Dock panel') if dock.isFloating() else tr('Undock panel'),
                 lambda: dock.setFloating(not dock.isFloating()))
+
+    def _add_language_menu(self, parent):
+        menu = parent.addMenu(tr('Language'))
+        group = QtGui.QActionGroup(menu)
+        preferred = preferred_language()
+        for code, label in LANGUAGES:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(code == preferred)
+            group.addAction(action)
+            action.triggered.connect(lambda _=False, code=code: self._choose_language(code))
+
+    def _choose_language(self, code):
+        App.ParamGet(PREFS).SetString("Language", code)
+        if code != language():
+            self._notice(tr('Restart FreeCAD to apply the Chat CAD language.'))
 
     def _build_empty(self):
         page = QtWidgets.QWidget()
@@ -168,16 +186,15 @@ class ChatPanel(QtWidgets.QWidget):
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(0)
         lay.addStretch(1)
-        kicker = QtWidgets.QLabel("COMECE AQUI")
+        kicker = QtWidgets.QLabel(tr('GET STARTED'))
         kicker.setObjectName("ccKicker")
         f = kicker.font()
         f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 0.6)
         kicker.setFont(f)
         lay.addWidget(kicker)
         lay.addSpacing(4)
-        for text, obj, gap in (("O que vamos modelar?", "ccHeadline", 6),
-                               ("Escolha um ponto de partida ou descreva a peça. Tudo sai com parâmetros "
-                                "que você ajusta depois.", "ccLead", 16)):
+        for text, obj, gap in ((tr('What would you like to model?'), "ccHeadline", 6),
+                               (tr('Choose a starting point or describe the part. You can adjust the parameters later.'), "ccLead", 16)):
             lab = QtWidgets.QLabel(text)
             lab.setObjectName(obj)
             lab.setWordWrap(True)
@@ -193,7 +210,7 @@ class ChatPanel(QtWidgets.QWidget):
         tip = QtWidgets.QHBoxLayout()
         tip.setSpacing(8)
         tip.addWidget(I.icon_label("crosshair", T["text3"], 14), 0, QtCore.Qt.AlignTop)
-        t = QtWidgets.QLabel("Dica: clique numa face da peça antes de pedir — a seleção vai junto com a mensagem.")
+        t = QtWidgets.QLabel(tr('Tip: Select a face before sending a request to include it with your message.'))
         t.setObjectName("ccTip")
         t.setWordWrap(True)
         tip.addWidget(t, 1)
@@ -204,7 +221,7 @@ class ChatPanel(QtWidgets.QWidget):
         self.footnote.setWordWrap(True)
         lay.addWidget(self.footnote)
         lay.addStretch(2)
-        scroll = QtWidgets.QScrollArea()            # em painéis baixos a tela inicial rola
+        scroll = QtWidgets.QScrollArea()            # Allow the welcome screen to scroll when the panel is short.
         scroll.setObjectName("ccScroll")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
@@ -226,7 +243,7 @@ class ChatPanel(QtWidgets.QWidget):
         self.chat.setSpacing(0)
         self.chat.addStretch(1)
         self.scroll.setWidget(holder)
-        # grudar no fim só se o usuário já estava lá
+        # Follow new output only if the view was already at the bottom.
         bar = self.scroll.verticalScrollBar()
         self._stick = True
         bar.valueChanged.connect(lambda v: setattr(self, "_stick", v >= bar.maximum() - 24))
@@ -241,7 +258,7 @@ class ChatPanel(QtWidgets.QWidget):
         lay.setContentsMargins(12, 10, 12, 12)
         lay.setSpacing(8)
 
-        self.quick = MenuButton("Ações rápidas")
+        self.quick = MenuButton(tr('Quick actions'))
         self.quick.setObjectName("ccQuick")
         self.quick.setIcon(I.icon("zap", T["text2"], 14))
         self.quick.setIconSize(QtCore.QSize(14, 14))
@@ -277,12 +294,12 @@ class ChatPanel(QtWidgets.QWidget):
         self.input = Prompt()
         self.input.setPlaceholderText(PLACEHOLDER["agent"])
         self.input.submitted.connect(self.send)
-        # Esc só para o que a tela mostra rodando (depois do "result" o CLI ainda fecha: não é parar)
+        # Escape stops only a visibly active turn.
         self.input.stopRequested.connect(lambda: self._busy_state and self._send_or_stop())
         self.input.textChanged.connect(self._sync_send)
         self.input.focusChanged.connect(lambda on: set_prop(self.composer, "focus", on))
         self.input.dragActive.connect(lambda on: set_prop(self.composer, "drop", on))
-        self.input.imagePasted.connect(lambda img: self._attach_qimage(img, "colado"))
+        self.input.imagePasted.connect(lambda img: self._attach_qimage(img, tr('clipboard')))
         self.input.filesDropped.connect(self._attach_files)
         fl.addWidget(self.input)
 
@@ -294,16 +311,16 @@ class ChatPanel(QtWidgets.QWidget):
         plus.setAutoRaise(True)
         plus.setIcon(I.icon("plus", T["text2"], 14, hover=T["text"]))
         plus.setIconSize(QtCore.QSize(14, 14))
-        plus.setToolTip("Anexar imagem ou desenhar")
-        plus.setAccessibleName("Anexar")
+        plus.setToolTip(tr('Attach an image or draw a sketch'))
+        plus.setAccessibleName(tr('Attach'))
         plus.setCursor(QtCore.Qt.PointingHandCursor)
         plus.setFocusPolicy(QtCore.Qt.TabFocus)
         plus.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         pm = TH.popup_menu(plus)
-        for ic, label, slot in (("pencil", "Desenhar na vista 3D", self._draw_on_view),
-                                ("sheet", "Folha em branco (croqui)", self._draw_blank), (None, None, None),
-                                ("image", "Anexar imagem…", self._pick_files),
-                                ("clipboard", "Colar print\tCtrl+V", self._paste_clipboard)):
+        for ic, label, slot in (("pencil", tr('Draw on the 3D view'), self._draw_on_view),
+                                ("sheet", tr('Sketch on a blank sheet'), self._draw_blank), (None, None, None),
+                                ("image", tr('Attach image…'), self._pick_files),
+                                ("clipboard", tr('Paste screenshot\tCtrl+V'), self._paste_clipboard)):
             if ic is None:
                 pm.addSeparator()
                 continue
@@ -324,7 +341,7 @@ class ChatPanel(QtWidgets.QWidget):
         self._set_mode("agent")
         return area
 
-    # --- menus da área de digitação -------------------------------------------
+    # Composer menus
 
     def _build_quick_menu(self, m):
         m.clear()
@@ -333,7 +350,7 @@ class ChatPanel(QtWidgets.QWidget):
         for sec, ic, label, prompt, needs in QUICK_ACTIONS:
             if sec != section:
                 section = sec
-                menu_section(m, sec if (sec != "Na seleção" or has_sel) else "Na seleção · clique numa face antes")
+                menu_section(m, sec if (sec != tr('On selection') or has_sel) else tr('On selection · select a face first'))
             a = m.addAction(I.icon(ic, T["text2"], 14, hover=T["text"]), label)
             a.setEnabled(has_sel or not needs)
             a.triggered.connect(lambda _=False, p=prompt: self._prefill(p))
@@ -342,8 +359,8 @@ class ChatPanel(QtWidgets.QWidget):
         m = self.mode_pill.menu()
         m.clear()
         g = QtGui.QActionGroup(m)
-        for key, ic, label, hint in (("agent", "sparkle", "Agente", "modela direto na peça"),
-                                     ("plan", "plan", "Planejar", "só conversa, não mexe na peça")):
+        for key, ic, label, hint in (("agent", "sparkle", tr('Agent'), tr('edits the model')),
+                                     ("plan", "plan", tr('Plan'), tr('discusses changes without editing the model'))):
             a = m.addAction(I.icon(ic, T["text2"], 14, hover=T["text"], on="check", on_color=T["text"]),
                             f"{label}\t{hint}")
             a.setCheckable(True)
@@ -354,20 +371,20 @@ class ChatPanel(QtWidgets.QWidget):
     def _set_mode(self, key):
         self.mode = key
         plan = key == "plan"
-        self.mode_pill.set_value("plan" if plan else "sparkle", "Planejar" if plan else "Agente",
-                                 tip="Agente: modela direto. Planejar: só conversa e propõe, sem mexer na peça.")
+        self.mode_pill.set_value("plan" if plan else "sparkle", tr('Plan') if plan else tr('Agent'),
+                                 tip=tr('Agent edits the model. Plan discusses and proposes changes without editing it.'))
         set_prop(self.composer, "plan", plan)
         self.input.setPlaceholderText(PLACEHOLDER[key])
         self._build_mode_menu()
 
     def _model_options(self, prov, cached=False):
-        """[(rótulo, valor)] do provedor. cached=True nunca roda nada lento (menus)."""
+        """Return (label, value) pairs. Cached lookups never block menus."""
         if cached and hasattr(prov, "cached_models"):
             return prov.cached_models()
         return prov.models()
 
     def _local_infos(self, prov):
-        """Modelos locais com capacidades, do cache (nunca rede aqui)."""
+        """Return local model capabilities from the cache."""
         try:
             infos = prov.catalog() if hasattr(prov, "catalog") else []
         except Exception:
@@ -401,38 +418,38 @@ class ChatPanel(QtWidgets.QWidget):
 
         local = [p for p in PROVIDERS if _is_local(p)]
         if local:
-            menu_section(m, "No seu computador · offline")
+            menu_section(m, tr('On your computer · offline'))
             for p in local:
                 infos = self._local_infos(p)
                 if not any(md.get("tools") for md in infos):
-                    # sem modelo usável a IA local continua escolhível: o aviso dela diz o que fazer
+                    # Keep local AI selectable so the banner can explain what is missing.
                     try:
                         ollama = p.settings()["backend"] == "ollama"
                     except Exception:
                         ollama = True
-                    add(p, "", f"{p.name} · conectar ao {'Ollama' if ollama else 'servidor'}", "cpu",
-                        "nenhum modelo com ferramentas" if infos else "nenhum modelo encontrado",
-                        tip="Escolha para ver como iniciar o servidor ou instalar um modelo.")
+                    add(p, "", tr('{0} · Connect to {1}', p.name, 'Ollama' if ollama else tr('server')), "cpu",
+                        tr('No tool-capable models') if infos else tr('No models found'),
+                        tip=tr('Select to see how to start the server or install a model.'))
                 for md in infos:
                     tools = bool(md.get("tools"))
                     hint = " · ".join(filter(None, [
-                        "ferramentas" if tools else "sem ferramentas",
-                        "visão" if md.get("vision") else "",
+                        tr('tools') if tools else tr('no tool support'),
+                        tr('vision') if md.get("vision") else "",
                         f'{md["ctx"] // 1000}k' if md.get("ctx") else ""]))
-                    # o agente local sempre manda as ferramentas: modelo sem elas não funciona nem no Planejar
+                    # Local models need tool support even in Plan mode.
                     add(p, md["name"], md["name"], "cpu", hint, tools,
-                        "" if tools else "Este modelo não usa ferramentas; o Chat CAD precisa delas.")
-        menu_section(m, "Na nuvem · precisa de conta")
+                        "" if tools else tr('This model does not support the tools Chat CAD needs.'))
+        menu_section(m, tr('Cloud · requires an account'))
         for p in (p for p in PROVIDERS if not _is_local(p)):
             ok = self._exe(p) is not None
             for label, value in self._model_options(p, cached=True):
-                add(p, value, f"{p.name} · {label}", "cloud", "" if ok else "não instalado", ok)
+                add(p, value, f"{p.name} · {label}", "cloud", "" if ok else tr('Not installed'), ok)
         m.addSeparator()
         m.addAction(I.icon("refresh", T["text2"], 14, hover=T["text"]),
-                    "Atualizar lista de modelos").triggered.connect(self._refresh_local_models)
+                    tr('Refresh model list')).triggered.connect(self._refresh_local_models)
 
     def _exe(self, prov):
-        """prov.exe() guardado (which + glob do WinGet levam ~50 ms cada a cada abertura do menu)."""
+        """Cache executable lookups to avoid repeating PATH and WinGet searches when menus open."""
         if prov.key not in self._exe_cache:
             self._exe_cache[prov.key] = prov.exe()
         return self._exe_cache[prov.key]
@@ -453,8 +470,8 @@ class ChatPanel(QtWidgets.QWidget):
 
     def _model_title(self):
         if _is_local(self.runner.prov):
-            return self._model or "sem modelo"
-        return self._labels.get(self._model) or self._model or "Padrão"
+            return self._model or tr('No model')
+        return self._labels.get(self._model) or self._model or tr('Default')
 
     def _update_model_pill(self):
         prov, local = self.runner.prov, _is_local(self.runner.prov)
@@ -463,8 +480,7 @@ class ChatPanel(QtWidgets.QWidget):
         text = label if (narrow or local) else f"{prov.name} · {label}"
         self.model_pill.set_value("cpu" if local else "cloud", text,
                                   T["brand"] if local else None, max_chars=18 if narrow else 26,
-                                  tip=f"{prov.name}{' (no seu computador)' if local else ''} · {label}\n"
-                                      "Clique para trocar de IA ou de modelo")
+                                  tip=tr('{0}{1} · {2}\nClick to switch providers or models', prov.name, tr(' (on your computer)') if local else '', label))
 
     def _local_info(self):
         prov = self.runner.prov
@@ -493,10 +509,10 @@ class ChatPanel(QtWidgets.QWidget):
             b.fit(max_w)
 
     def _sync_gear(self):
-        # engrenagem só na IA local; no painel estreito ela vai para o menu "Mais opções"
+        # Show local AI settings in More options if the panel is too narrow for the button.
         self.title.gear_btn.setVisible(_is_local(self.runner.prov) and self.width() >= NARROW)
 
-    # --- ações ---------------------------------------------------------------
+    # Panel actions
 
     def _prefill(self, text):
         self.input.setPlainText(text)
@@ -504,7 +520,7 @@ class ChatPanel(QtWidgets.QWidget):
         self.input.moveCursor(QtGui.QTextCursor.End)
 
     def _recheck(self):
-        self._exe_cache.clear()                 # o usuário pode ter acabado de instalar o CLI
+        self._exe_cache.clear()                 # Invalidate cached executable paths after the user installs a CLI.
         self._online = None
         self._set_busy(self.runner.busy())
         self.auth.run(self.runner.prov)
@@ -517,20 +533,20 @@ class ChatPanel(QtWidgets.QWidget):
         if self.runner.prov is local:
             self._recheck()
             return
-        from chatcad_local import Catalog                 # assíncrono; não mexe no status do atual
+        from chatcad_local import Catalog                 # Refresh asynchronously without changing the current provider's status.
         if self._local_catalog is None or self._local_catalog.prov is not local:
             self._local_catalog = Catalog(local, self)
             self._local_catalog.ready.connect(self._on_local_catalog)
         self._local_catalog.refresh()
 
     def _on_local_catalog(self, ok, msg):
-        if _is_local(self.runner.prov):         # trocou para a IA local no meio: o aviso dela cuida
+        if _is_local(self.runner.prov):         # Let the local provider's connection banner take over after a switch.
             return
         if ok:
-            self.banner.show_message("info", "Modelos locais atualizados", html.escape(msg), recheck=False)
+            self.banner.show_message("info", tr('Local models refreshed'), html.escape(msg), recheck=False)
             QtCore.QTimer.singleShot(4000, self, lambda: self.banner.kind == "info" and self.banner.hide())
         else:
-            self.banner.show_message("warn", "Não consegui atualizar os modelos locais",
+            self.banner.show_message("warn", tr('Could not refresh local models'),
                                      self._local_problem(msg)[1], recheck=False)
 
     def _log_path(self):
@@ -547,7 +563,7 @@ class ChatPanel(QtWidgets.QWidget):
     def _open_attachments_dir(self):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(attachments_dir()))
 
-    # --- anexos -------------------------------------------------------------
+    # Attachments
 
     def _attach_qimage(self, img, tag):
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -556,8 +572,8 @@ class ChatPanel(QtWidgets.QWidget):
         while os.path.exists(path):
             path = os.path.join(attachments_dir(), f"{stamp}-{tag}-{n}.png")
             n += 1
-        if img.isNull() or not img.save(path, "PNG"):    # sem arquivo, nada de anexo fantasma
-            self._notice("Não consegui salvar a imagem na pasta de anexos.")
+        if img.isNull() or not img.save(path, "PNG"):    # Skip attachments whose files no longer exist.
+            self._notice(tr('Could not save the image to the attachments folder.'))
             return
         self._add_attachment(path)
 
@@ -595,8 +611,7 @@ class ChatPanel(QtWidgets.QWidget):
             except Exception:
                 bridge = None
             if not bridge:
-                warn = (f"{self._model} não enxerga imagens e não há modelo de visão instalado — "
-                        "use um modelo da nuvem ou descreva em texto.")
+                warn = (tr('{0} cannot process images and no vision model is installed. Choose a cloud model or describe the image in text.', self._model))
         self.vision_warn.setText(warn)
         self.vision_warn.setVisible(bool(warn))
         self._sync_send()
@@ -607,23 +622,22 @@ class ChatPanel(QtWidgets.QWidget):
         self._refresh_attachments()
 
     def _sketch(self, image, title):
-        if image is None or image.isNull():     # arquivo apagado, formato não suportado ou captura que falhou
-            self._notice("Não consegui abrir a imagem para desenhar (o arquivo sumiu ou o formato "
-                         "não é suportado).")
+        if image is None or image.isNull():     # The file is missing, unsupported, or could not be captured.
+            self._notice(tr('Could not open the image for drawing. The file is missing or its format is unsupported.'))
             return None
         dlg = SketchDialog(image, title, Gui.getMainWindow())
-        try:                                    # filha da janela principal: sem isto vivia até fechar o FreeCAD
+        try:                                    # Release the dialog when it closes instead of keeping it with the main window.
             return dlg.image() if dlg.exec() == QtWidgets.QDialog.Accepted else None
         finally:
             dlg.deleteLater()
 
     def _edit_attachment(self, path):
-        img = self._sketch(QtGui.QImage(path), "Desenhar por cima")
+        img = self._sketch(QtGui.QImage(path), tr('Draw on image'))
         if img is not None and path in self._attachments:
             i = self._attachments.index(path)
             new = os.path.join(attachments_dir(), time.strftime("%Y%m%d-%H%M%S-rabisco.png"))
             if not img.save(new, "PNG"):
-                self._notice("Não consegui salvar a imagem na pasta de anexos.")
+                self._notice(tr('Could not save the image to the attachments folder.'))
                 return
             self._attachments[i] = new
             self._refresh_attachments()
@@ -641,37 +655,36 @@ class ChatPanel(QtWidgets.QWidget):
             w, h = 1200, 900
         scale = min(1.5, 1600.0 / max(w, h, 1))
         view.saveImage(tmp, int(w * scale), int(h * scale), "Current")
-        img = self._sketch(QtGui.QImage(tmp), "Desenhar na vista")
+        img = self._sketch(QtGui.QImage(tmp), tr('Draw on view'))
         if img is not None:
-            self._attach_qimage(img, "vista")
+            self._attach_qimage(img, tr('view'))
 
     def _draw_blank(self):
-        img = self._sketch(blank_sheet(), "Folha em branco")
+        img = self._sketch(blank_sheet(), tr('Blank sheet'))
         if img is not None:
-            self._attach_qimage(img, "croqui")
+            self._attach_qimage(img, tr('sketch'))
 
     def _pick_files(self):
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Anexar imagens", os.path.expanduser("~"),
-            "Imagens (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
+            self, tr('Attach images'), os.path.expanduser("~"),
+            tr('Images') + " (*.png *.jpg *.jpeg *.webp *.gif *.bmp)")
         self._attach_files(paths)
 
     def _paste_clipboard(self):
         md = QtWidgets.QApplication.clipboard().mimeData()
         img = QtGui.QImage(md.imageData()) if md is not None and md.hasImage() else QtGui.QImage()
-        if not img.isNull():                    # botão "colar print": a imagem, mesmo com texto junto (Office)
-            self._attach_qimage(img, "colado")
+        if not img.isNull():                    # Explicit screenshot paste prefers the image even if Office also supplied text.
+            self._attach_qimage(img, tr('clipboard'))
         elif md is not None and md.hasUrls():
             self.input.insertFromMimeData(md)
         else:
-            self._notice("Não há imagem na área de transferência. Tire um print (Win+Shift+S) "
-                         "e tente de novo.")
+            self._notice(tr('The clipboard has no image. Take a screenshot (Win+Shift+S) and try again.'))
 
-    # --- conversa ------------------------------------------------------------
+    # Conversation control
 
     def new_chat(self):
-        # o turno que estiver rodando morre aqui; o que ele ainda mandar até o próximo envio é eco
-        # (send() zera _stopping)
+        # Stop any active turn and ignore its remaining output.
+        # send() clears the stopping state.
         self._stopping = True
         self._send_when_idle = False
         self.runner.reset()
@@ -687,10 +700,10 @@ class ChatPanel(QtWidgets.QWidget):
         self._set_busy(False)
 
     def _send_or_stop(self):
-        # decide pelo que a tela mostra: com a resposta pronta e o CLI ainda fechando, o botão já é
-        # "Enviar" e o clique entra na fila (send()), nunca para o turno que terminou
+        # Use the visible state to decide whether to stop or send.
+        # When the answer is ready but the CLI is exiting, queue the request.
         if self._busy_state:
-            if self._stopping:                  # 2º clique / Esc repetido: já parou
+            if self._stopping:                  # Ignore repeated Stop and Escape presses.
                 return
             self._stopping = True
             self.runner.stop()
@@ -699,14 +712,14 @@ class ChatPanel(QtWidgets.QWidget):
                 self._think = None
                 self._group.close_group(interrupted=True)
                 self._group = None
-            self._add(TurnFooter(f"Interrompido · {fmt_secs(time.time() - self._turn_started)}", ok=False),
+            self._add(TurnFooter(tr('Stopped · {0}', fmt_secs(time.time() - self._turn_started)), ok=False),
                       space=6)
             self._set_busy(False)
         else:
             self.send()
 
     def _bubble_max(self):
-        return max(160, int((self.width() - 32 - 10) * 0.85))     # margens da conversa + rolagem
+        return max(160, int((self.width() - 32 - 10) * 0.85))     # Account for chat margins and scrolling.
 
     def send(self):
         text = self.input.toPlainText().strip()
@@ -714,20 +727,20 @@ class ChatPanel(QtWidgets.QWidget):
         if not text and not images:
             return
         if self.runner.busy():
-            if not self._busy_state:            # resposta pronta, o CLI ainda fechando: envia quando sair
+            if not self._busy_state:            # Queue until the CLI exits after its response.
                 self._send_when_idle = True
-                self.title.set_status("busy", "enviando assim que o anterior fechar…")
+                self.title.set_status("busy", tr('Sending when the previous request closes…'))
             return
         self._send_when_idle = False
         if not text:
-            text = "Veja a imagem anexada e faça o que está marcado nela."
+            text = tr('Look at the attached image and make the marked changes.')
         self.input.clear()
         self._attachments = []
         self._refresh_attachments()
         self._dispatch(text, images)
 
     def _dispatch(self, text, images):
-        """Manda um pedido já pronto (do campo ou de "Tentar de novo"); não mexe no rascunho."""
+        """Dispatch a prepared request without changing the current draft."""
         self._last_request = (text, list(images))
         self.stack.setCurrentIndex(1)
 
@@ -749,18 +762,18 @@ class ChatPanel(QtWidgets.QWidget):
         self._turn_started = time.time()
         self._stats_mark = len(self.runner.turn_stats())
         self.runner.send(prompt, model=self._model, plan=self.mode == "plan", cwd=cwd, images=images,
-                         use_selection=self._use_selection)        # a IA local monta o próprio contexto
+                         use_selection=self._use_selection)        # The local agent builds its own context.
         self._set_busy(self.runner.busy())
 
     def _retry(self, request):
-        """Reenvia o pedido que falhou (guardado no aviso), sem tocar no rascunho nem nos anexos."""
+        """Retry the failed request without touching new text or attachments."""
         if not request or self._busy_state:
             return
         text, images = request
         images = [p for p in images if os.path.isfile(p)]
-        if self.runner.busy():                  # resposta pronta, o CLI ainda fechando: vai na fila
+        if self.runner.busy():                  # Queue a retry until the CLI exits.
             self._send_when_idle = (text, images)
-            self.title.set_status("busy", "enviando assim que o anterior fechar…")
+            self.title.set_status("busy", tr('Sending when the previous request closes…'))
             return
         self._send_when_idle = False
         self._dispatch(text, images)
@@ -771,31 +784,31 @@ class ChatPanel(QtWidgets.QWidget):
     def _set_busy(self, busy):
         prov, local = self.runner.prov, _is_local(self.runner.prov)
         if busy:
-            state, word = "busy", "trabalhando…"
+            state, word = "busy", tr('Working…')
         elif self._online is None:
-            state, word = "idle", "verificando…"
+            state, word = "idle", tr('Checking…')
         elif not self._online:
-            state, word = "off", "desligado" if local else "desconectado"
+            state, word = "off", tr('offline') if local else tr('disconnected')
         else:
-            state, word = "ok", "pronto"
+            state, word = "ok", tr('ready')
         tip = self._auth_msg if (self._auth_msg and not busy) else None
         full = f"{prov.name} · {self._model_title()} · {word}"
-        short = f"{word} · {self._model_title()}"            # painel estreito: o estado vem antes e não some
+        short = f"{word} · {self._model_title()}"            # Show the status first on narrow panels so it remains visible.
         self.title.set_status(state, short if self.width() < NARROW else full, tip or full)
         self._busy_state = bool(busy)
         self._sync_send()
 
     def _on_idle(self):
-        """O processo do CLI saiu depois da resposta: o botão volta a Enviar (e sai o que ficou na fila)."""
+        """Restore the Send button and dispatch any queued request once the CLI has exited."""
         self._set_busy(self.runner.busy())
         if self._send_when_idle and not self.runner.busy():
             queued, self._send_when_idle = self._send_when_idle, False
-            if isinstance(queued, tuple):       # "Tentar de novo" na fila: o pedido guardado
+            if isinstance(queued, tuple):       # Dispatch the stored retry request.
                 self._retry(queued)
             else:
                 self.send()
 
-    # --- seleção do FreeCAD --------------------------------------------------
+    # FreeCAD selection
 
     def _selection(self):
         try:
@@ -832,20 +845,20 @@ class ChatPanel(QtWidgets.QWidget):
         doc = App.ActiveDocument
         lines = []
         if doc:
-            lines.append(f"Documento ativo: {doc.Name}" + (f" ({doc.FileName})" if doc.FileName else " (não salvo)"))
+            lines.append(tr('Active document: {0}', doc.Name) + (f" ({doc.FileName})" if doc.FileName else tr(' (unsaved)')))
         sel = self._selection() if self._use_selection else []
         if sel:
-            lines.append("Contexto da seleção (o que o usuário clicou no FreeCAD):")
+            lines.append(tr('Selection context (what the user selected in FreeCAD):'))
             for s in sel:
-                subs = [n for n in s.SubElementNames if n] or ["(objeto inteiro)"]
+                subs = [n for n in s.SubElementNames if n] or [tr('(whole object)')]
                 pts = [f"({p.x:.2f}, {p.y:.2f}, {p.z:.2f})" for p in s.PickedPoints]
-                line = f"- objeto {s.ObjectName} (\"{s.Object.Label}\"), elementos: {', '.join(subs)}"
+                line = tr('- Object {0} ("{1}"), elements: {2}', s.ObjectName, s.Object.Label, ', '.join(subs))
                 if pts:
-                    line += f"; pontos clicados: {', '.join(pts)}"
+                    line += tr('; selected points: {0}', ', '.join(pts))
                 lines.append(line)
         return "\n".join(lines)
 
-    # --- mensagens -----------------------------------------------------------
+    # Chat messages
 
     def _add(self, w, space=0, align=None):
         if space:
@@ -878,14 +891,14 @@ class ChatPanel(QtWidgets.QWidget):
         if self._stopping:
             return
         if self._think is None:
-            self._think = self._ensure_group().add(f"__think{time.time()}", "bulb", "Raciocinando",
-                                                   "O que o modelo pensou antes de agir", kind="thinking")
+            self._think = self._ensure_group().add(f"__think{time.time()}", "bulb", tr('Reasoning…'),
+                                                   tr('The model’s reasoning before taking action'), kind="thinking")
         self._think.append_detail(chunk)
 
     def _end_thinking(self):
         if self._think is not None:
             if self._think.state == "run":
-                self._think.finish(title=f"Pensou por {fmt_secs(time.time() - self._think.t0)}")
+                self._think.finish(title=tr('Thought for {0}', fmt_secs(time.time() - self._think.t0)))
             self._think = None
 
     def _on_break(self):
@@ -895,7 +908,7 @@ class ChatPanel(QtWidgets.QWidget):
     def _on_text(self, chunk):
         if self._stopping or not chunk:
             return
-        self._close_group()                            # ordem cronológica: texto fecha o grupo
+        self._close_group()                            # Close the tool group before displaying the next text message.
         if self._answer is None:
             self._answer = self._add(AnswerView(), space=6)
             self._answers.append(self._answer)
@@ -910,7 +923,7 @@ class ChatPanel(QtWidgets.QWidget):
         kind = "thinking" if short == "thinking" else "tool"
         row = self._ensure_group().add(tool_id, ic, title, tip, hint, detail, kind)
         if short == "thinking":
-            row.setToolTip("O modelo está pensando antes de responder")
+            row.setToolTip(tr('The model is thinking before responding'))
 
     def _on_tool_done(self, tool_id, error, images, output=""):
         if self._stopping:
@@ -919,9 +932,9 @@ class ChatPanel(QtWidgets.QWidget):
             row = self._group.rows.get(tool_id)
             title = None
             if row is not None and row.kind == "thinking" and not error:
-                title = f"Pensou por {fmt_secs(time.time() - row.t0)}"
+                title = tr('Thought for {0}', fmt_secs(time.time() - row.t0))
             self._group.finish_step(tool_id, error, output, title)
-        if images:                                     # 1 miniatura por grupo, atualizada no lugar
+        if images:                                     # Update a group's single preview in place.
             if self._thumb is None:
                 self._thumb = self._add(ImageThumb(images[-1]), space=6)
             else:
@@ -936,8 +949,8 @@ class ChatPanel(QtWidgets.QWidget):
         return (tok / secs if tok and secs > 0 else None), used
 
     def _on_finished(self, result):
-        if self._stopping:              # turno parado: já mostramos "Interrompido"; o resto até o
-            self._set_busy(self.runner.busy())          # próximo envio é eco do processo morto
+        if self._stopping:              # The UI already shows that the turn stopped.
+            self._set_busy(self.runner.busy())          # Ignore output until a new request starts.
             return
         self._flush()
         self._close_group()
@@ -945,21 +958,24 @@ class ChatPanel(QtWidgets.QWidget):
         secs = time.time() - self._turn_started
         if result.get("is_error"):
             msg = (result.get("result") or "").strip() or \
-                f"{self.runner.prov.name} terminou com erro sem dar detalhes. Veja o log do último pedido."
+                tr('{0} failed without providing details. See the last request log.', self.runner.prov.name)
             self._error_callout(msg)
             if "login" in msg.lower():
                 self.auth.run(self.runner.prov)
             return
         md = "\n\n".join(a.source_md for a in self._answers if a.source_md.strip())
         tok_s, used = self._turn_stats()
-        extra = (" · " + f"{tok_s:.1f}".replace(".", ",") + " tok/s") if tok_s else ""
+        rate = f"{tok_s:.1f}" if tok_s else ""
+        if language() == "pt-BR":
+            rate = rate.replace(".", ",")
+        extra = f" · {rate} tok/s" if rate else ""
         doc = App.ActiveDocument
         has_params = False
         try:
             has_params = bool(doc and doc.getObject("Parametros"))
         except Exception:
             pass
-        self._add(TurnFooter(f"Concluído em {fmt_secs(secs)} · {self._model_title()}{extra}",
+        self._add(TurnFooter(tr('Completed in {0} · {1}{2}', fmt_secs(secs), self._model_title(), extra),
                              on_copy=(lambda: QtWidgets.QApplication.clipboard().setText(md)) if md else None,
                              on_params=self._open_params if has_params else None), space=8)
         if _is_local(self.runner.prov) and used:
@@ -968,8 +984,8 @@ class ChatPanel(QtWidgets.QWidget):
             except Exception:
                 ctx = 0
             if ctx and used >= 0.8 * ctx:
-                self._add(Callout("info", "Conversa longa — comece uma nova para o modelo local não se perder.",
-                                  [("Nova conversa", self.new_chat)]), space=8)
+                self._add(Callout("info", tr('This chat is getting long. Start a new one to help the local model stay on track.'),
+                                  [(tr('New chat'), self.new_chat)]), space=8)
         try:
             if doc:
                 doc.recompute()
@@ -984,10 +1000,10 @@ class ChatPanel(QtWidgets.QWidget):
             pass
 
     def _error_callout(self, msg):
-        # cada aviso guarda o pedido que falhou: "Tentar de novo" num aviso antigo não manda o último
-        actions = [("Tentar de novo", lambda _=False, r=self._last_request: self._retry(r))]
+        # Each retry button refers to its own failed request.
+        actions = [(tr('Try again'), lambda _=False, r=self._last_request: self._retry(r))]
         if not _is_local(self.runner.prov) and os.path.exists(self._log_path()):
-            actions.append(("Ver log", self._open_log))
+            actions.append((tr('View log'), self._open_log))
         self._add(Callout("error", msg, actions), space=8)
 
     def _on_failed(self, msg):
@@ -1003,12 +1019,12 @@ class ChatPanel(QtWidgets.QWidget):
         if _is_local(self.runner.prov):
             self.auth.run(self.runner.prov)
 
-    # --- conexão com o provedor ----------------------------------------------
+    # Provider connection
 
     def _on_auth(self, ok, msg):
         prov = self.runner.prov
         local = _is_local(prov)
-        if local:                       # a lista de modelos vem do servidor: atualiza o seletor
+        if local:                       # Refresh the model picker with the server's list.
             self._fill_models(prov)
         self._online = bool(ok)
         self._auth_msg = msg or ""
@@ -1020,31 +1036,32 @@ class ChatPanel(QtWidgets.QWidget):
             title, body = self._local_problem(msg)
             self.banner.show_message("warn", title, body, prov.connect_label)
         elif prov.exe() is None:
-            self.banner.show_message("error", f"{prov.name} não está instalado",
-                                     html.escape(msg or "") + " Instale o CLI e clique em Verificar de novo.")
+            self.banner.show_message("error", tr('{0} is not installed', prov.name),
+                                     html.escape(msg or "") + tr(' Install the CLI and click Check again.'))
         else:
-            self.banner.show_message("warn", f"{prov.name} não está conectado",
-                                     html.escape(f"Clique em Conectar. {prov.login_hint} "
-                                                 "Depois clique em Verificar de novo."),
-                                     getattr(prov, "login_label", "Conectar"))
+            self.banner.show_message("warn", tr('{0} is not connected', prov.name),
+                                     html.escape(tr('Click Connect. {0} Then click Check again.', prov.login_hint)),
+                                     getattr(prov, "login_label", tr('Connect')))
         self._set_busy(self.runner.busy())
 
     def _local_problem(self, msg):
-        """(título, html) do aviso da IA local; o erro técnico fica na dica do ponto de status."""
+        """Return a local connection banner's title and HTML. The status tooltip holds the
+        technical error.
+        """
         local = next((p for p in PROVIDERS if _is_local(p)), None)
         try:
             ollama = local.settings()["backend"] == "ollama"
         except Exception:
             ollama = True
-        if "não respondeu" in (msg or ""):
+        if tr('did not respond') in (msg or ""):
             if ollama:
                 private = local is not None and _local_host(local) is None
-                return ("O Ollama não está respondendo",
-                        "Abra o app do Ollama ou rode <code>ollama serve</code>."
-                        + (" Nada sai do seu computador." if private else ""))
-            return ("O servidor de IA local não está respondendo",
-                    "Abra o servidor (LM Studio, llama.cpp…) e confira o endereço em Configurar.")
-        return "A IA local não está pronta", html.escape(msg or "")
+                return (tr('Ollama is not responding'),
+                        tr('Open Ollama or run <code>ollama serve</code>.')
+                        + (tr(' No data leaves your computer.') if private else ""))
+            return (tr('The local AI server is not responding'),
+                    tr('Start the server (LM Studio, llama.cpp, etc.) and check its address in Settings.'))
+        return tr('Local AI is not ready'), html.escape(msg or "")
 
     def _open_settings(self):
         from chatcad_settings import LocalSettingsDialog
@@ -1058,25 +1075,25 @@ class ChatPanel(QtWidgets.QWidget):
         finally:
             dlg.deleteLater()
         if accepted:
-            self._sync_footnote()        # o endereço pode ter saído (ou voltado) deste computador
+            self._sync_footnote()        # The server may have changed between local and remote.
         if accepted and prov is self.runner.prov:
             if self._busy_state:
-                self._send_or_stop()     # para como o botão Parar (grupo fecha, "Interrompido")
-            self.new_chat()              # servidor/modelo podem ter mudado: o agente esquece a conversa
+                self._send_or_stop()     # Stop the turn and close its tool group.
+            self.new_chat()              # Discard the old conversation after changing the server or model.
             self._recheck()
 
     def _open_login(self):
         prov = self.runner.prov
         if _is_local(prov):
-            if prov.connect_label == "Configurar":
+            if prov.connect_label == tr('Settings'):
                 self._open_settings()
                 return
-            prov.start_server()          # abre o Ollama e confere de novo em alguns segundos
+            prov.start_server()          # Start Ollama and check its connection again shortly.
             for ms in (3000, 8000, 15000):
                 QtCore.QTimer.singleShot(ms, lambda p=prov: self.auth.run(p) if self.runner.prov is p else None)
-            self.banner.show_message("info", "Abrindo o Ollama…",
-                                     "Vou conferir de novo em alguns segundos."
-                                     + (" Nada sai do seu computador." if _local_host(prov) is None else ""))
+            self.banner.show_message("info", tr('Starting Ollama…'),
+                                     tr('Checking again in a few seconds.')
+                                     + (tr(' No data leaves your computer.') if _local_host(prov) is None else ""))
             return
         cmd = prov.login_cmd()
         if not (cmd and cmd[0]):
@@ -1097,7 +1114,7 @@ class ChatPanel(QtWidgets.QWidget):
                 QtCore.QProcess.startDetached(term, args + ["sh", "-c", f"{line}; exec $SHELL"])
                 return
         QtWidgets.QMessageBox.information(
-            self, title, f"Abra um terminal e rode:\n\n{line}\n\nDepois clique em Verificar de novo no painel.")
+            self, title, tr('Open a terminal and run:\n\n{0}\n\nThen click Check again in the panel.', line))
 
     def _apply_provider(self, key, initial=False):
         prov = provider(key)
@@ -1119,19 +1136,19 @@ class ChatPanel(QtWidgets.QWidget):
     def _sync_footnote(self):
         prov = self.runner.prov
         if not _is_local(prov):
-            text = "Enter envia · Shift+Enter quebra linha · Ctrl+V cola um print"
+            text = tr('Enter sends · Shift+Enter adds a line break · Ctrl+V pastes a screenshot')
         else:
             host = _local_host(prov)
-            text = ("Modelo local: nada sai do seu computador. Pode ser mais lento no notebook." if host is None
-                    else f"IA em {host}: os pedidos, os dados do documento e as imagens vão para esse servidor.")
+            text = (tr('Local model: data stays on this computer. Responses may be slower on a laptop.') if host is None
+                    else tr('AI at {0}: requests, document data, and images are sent to this server.', host))
         self.footnote.setText(text)
 
     def _fill_models(self, prov):
-        fetch = getattr(prov, "fetch_models", None)     # Antigravity: "agy models" leva até 20 s
+        fetch = getattr(prov, "fetch_models", None)     # Listing Antigravity models can take up to 20 seconds.
         if fetch is not None:
             fetch(self, lambda p=prov: self._fill_models(p) if self.runner.prov is p else None)
         opts = self._model_options(prov, cached=True)
-        self._labels = {v: label for label, v in opts}        # sem ler arquivos a cada resize
+        self._labels = {v: label for label, v in opts}        # Use cached labels during resize.
         values = [v for _l, v in opts]
         saved = App.ParamGet(PREFS).GetString("Model_" + prov.key, "")
         if saved in values:
@@ -1146,27 +1163,28 @@ class ChatPanel(QtWidgets.QWidget):
 # ---------------------------------------------------------------------------
 
 def autostart(attempt=1):
-    """Chamado pelo InitGui no início do FreeCAD. Se a janela principal ainda não estiver pronta,
-    tenta de novo algumas vezes; qualquer falha vai para chatcad_startup.log (nunca em silêncio)."""
+    """Install the panel on FreeCAD startup and retry if the window is not ready. Log failures
+    to chatcad_startup.log.
+    """
     import traceback
     log = os.path.join(App.getUserAppDataDir(), "chatcad_startup.log")
     try:
         mw = Gui.getMainWindow()
         if mw is None or not mw.isVisible():
-            raise RuntimeError("a janela principal do FreeCAD ainda não está pronta")
+            raise RuntimeError(tr('The FreeCAD main window is not ready yet'))
         install(mw)
         if mw.findChild(QtWidgets.QDockWidget, DOCK_NAME) is None:
-            raise RuntimeError("o painel não ficou na janela principal")
+            raise RuntimeError(tr('The panel did not appear in the main window'))
     except Exception as e:
         try:
             with open(log, "a", encoding="utf-8") as f:
-                f.write(f"tentativa {attempt}: {e}\n{traceback.format_exc()}\n")
+                f.write(tr('Attempt {0}: {1}\n{2}\n', attempt, e, traceback.format_exc()))
         except OSError:
             pass
         if attempt < 5:
             QtCore.QTimer.singleShot(2000 * attempt, lambda: autostart(attempt + 1))
         else:
-            App.Console.PrintError(f"Chat CAD: falha ao abrir o painel: {e} (detalhes em {log})\n")
+            App.Console.PrintError(tr('Chat CAD: Could not open the panel: {0} (see {1} for details)\n', e, log))
 
 
 def install(mw=None):
@@ -1175,16 +1193,16 @@ def install(mw=None):
     if old:
         return old
     TH.tokens()
-    dock = QtWidgets.QDockWidget("Chat CAD", mw)            # windowTitle ainda nomeia o item em Exibir › Painéis
+    dock = QtWidgets.QDockWidget("Chat CAD", mw)            # windowTitle labels the entry in View > Panels.
     dock.setObjectName(DOCK_NAME)
     dock.setFeatures(QtWidgets.QDockWidget.DockWidgetClosable | QtWidgets.QDockWidget.DockWidgetMovable
                      | QtWidgets.QDockWidget.DockWidgetFloatable)
-    dock.setStyleSheet(TH.load_qss())                       # 1 folha só: barra + painel + menus + dicas
+    dock.setStyleSheet(TH.load_qss())                       # One stylesheet covers the panel, title bar, menus, and tooltips.
     dock.setFont(TH.ui_font(13))
     panel = ChatPanel(dock)
     dock.setWidget(panel)
     title = panel.title
-    if App.ParamGet(PREFS).GetBool("NativeTitleBar", False):   # fallback se o Overlay do FreeCAD brigar
+    if App.ParamGet(PREFS).GetBool("NativeTitleBar", False):   # Use a native title bar if FreeCAD's overlay conflicts with the custom one.
         title.set_native(True)
         panel.layout().insertWidget(0, title)
     else:

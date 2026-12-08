@@ -1,6 +1,8 @@
-"""Partes puras (sem Qt e sem FreeCAD) do provedor de IA local: prompt, ferramentas, leitura dos
-streams (Ollama NDJSON e OpenAI SSE), conserto de argumentos e controle do histórico.
-Testável com qualquer Python 3.9+ (python -m unittest tests.test_llm)."""
+"""Pure Python helpers for the local provider: prompts, tool schemas, stream parsing, and
+history. Run tests/test_llm.py with Python 3.9 or newer.
+"""
+
+from chatcad_i18n import tr
 
 import ast
 import difflib
@@ -11,73 +13,67 @@ import re
 # prompt
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT_LOCAL = """Você é o agente de modelagem do Chat CAD, dentro do FreeCAD. Responda em português do Brasil, curto: o usuário é iniciante em CAD.
+SYSTEM_PROMPT_LOCAL = tr("""You are Chat CAD’s modeling agent inside FreeCAD. Respond briefly in plain English for a user who is new to CAD.
 
-Como trabalhar:
-1. Para criar ou mudar a peça, chame run_python. Nunca mostre código ao usuário. Peça com várias partes: construa em etapas, uma chamada run_python por etapa com no máximo 40 linhas (os objetos e variáveis continuam existindo entre as chamadas).
-2. Leia o resultado. Se vier ERRO, corrija e chame de novo (o passo com erro já foi desfeito).
-3. Para só mudar uma medida que já existe, use set_parameter.
-4. No fim, diga em 1 a 3 linhas o que mudou e qual parâmetro da planilha Parametros ajustar (não cite nomes de ferramentas).
+Workflow:
+1. To create or change a part, call run_python. Do not show code to the user. For multi-part work, build in steps of at most 40 lines, one run_python call per step. Objects and variables persist across calls.
+2. Read the result. If it reports ERROR, correct it and try again. The failed step was already undone.
+3. To change an existing dimension, use set_parameter.
+4. In one to three lines, summarize what changed and which parameter to adjust in the Parametros spreadsheet. Do not mention tool names.
 
-Regras:
-- Sempre paramétrico: crie cada medida com param("nome", valor) e ligue nas propriedades com liga(objeto, Propriedade="expressão"). Em liga, x=, y=, z= posicionam o objeto e angulo= gira em graus (eixo Z).
-- Nomes de parâmetros em português, minúsculos, sem acento (largura, furo_d). Medidas em mm.
-- Já existem: App, Part, Vector, math, doc (documento ativo), param, liga, sel (seleção do usuário).
-- Cada objeto novo com nome próprio; nunca use o mesmo objeto como Base e Tool.
-- O sistema recalcula, confere o sólido, esconde objetos auxiliares e faz backup sozinho.
-- Impressão 3D: paredes de pelo menos 1.2 mm.
+Rules:
+- Always model parametrically. Create each dimension with param("nome", valor), then link it with liga(objeto, Propriedade="expression"). In liga, x=, y=, z= set position, and angulo= rotates about Z in degrees.
+- Use lowercase English aliases for new parameters. Reuse existing aliases as written. Examples (width, hole_diameter). Dimensions are in mm.
+- The environment provides App, Part, Vector, math, doc (the active document), param, liga, and sel (the user’s selection).
+- Give every new object a unique name. Do not use the same object for Base and Tool.
+- The system recomputes, checks the solid, hides helper objects, and makes backups automatically.
+- For 3D printing, use walls at least 1.2 mm thick.
 
-Exemplo: placa 60x40x4 com dois furos de 4 mm a 8 mm das bordas.
-param("largura", 60); param("profundidade", 40); param("espessura", 4)
-param("furo_d", 4); param("margem", 8)
+Example: a 60×40×4 mm plate with two 4 mm holes, each 8 mm from the edges.
+param("width", 60); param("depth", 40); param("thickness", 4)
+param("hole_diameter", 4); param("margin", 8)
 placa = doc.addObject("Part::Box", "Placa")
-liga(placa, Length="largura", Width="profundidade", Height="espessura")
+liga(placa, Length="width", Width="depth", Height="thickness")
 furo1 = doc.addObject("Part::Cylinder", "Furo1")
-liga(furo1, Radius="furo_d / 2", Height="espessura", x="margem", y="profundidade / 2")
+liga(furo1, Radius="hole_diameter / 2", Height="thickness", x="margin", y="depth / 2")
 furo2 = doc.addObject("Part::Cylinder", "Furo2")
-liga(furo2, Radius="furo_d / 2", Height="espessura", x="largura - margem", y="profundidade / 2")
+liga(furo2, Radius="hole_diameter / 2", Height="thickness", x="width - margin", y="depth / 2")
 furos = doc.addObject("Part::MultiFuse", "Furos")
 furos.Shapes = [furo1, furo2]
 peca = doc.addObject("Part::Cut", "Peca")
 peca.Base = placa
 peca.Tool = furos
 
-Referência:
-- Part::Box (Length, Width, Height; canto em x, y, z), Part::Cylinder (Radius, Height; centro da base em x, y, z), Part::Sphere (Radius), Part::Cone (Radius1, Radius2, Height)
-- Part::Cut, Part::Fuse, Part::Common (Base, Tool). Um furo só: peca.Tool = furo. Part::MultiFuse só com 2 ou mais (Shapes = [a, b])
-- Arredondar: arredonda(obj, 10, arestas(obj, eixo="y", z=95)) cria o arredondamento (raio 10) nas arestas paralelas a Y que estão em z=95; arestas(obj, eixo=..., x=/y=/z=...) acha os números das arestas pela posição. Depois use o objeto devolvido como Base do próximo passo.
-- Furo no centro de um cilindro: os dois cilindros ficam em x=0, y=0 (não passe x, y).
-- Girar em X ou Y: obj.Placement.Rotation = App.Rotation(Vector(1, 0, 0), 90)
-"""
+Reference:
+- Part::Box (Length, Width, Height; corner at x, y, z), Part::Cylinder (Radius, Height; base center at x, y, z), Part::Sphere (Radius), Part::Cone (Radius1, Radius2, Height).
+- Part::Cut, Part::Fuse, and Part::Common (Base, Tool). For a single hole, use peca.Tool = furo. Part::MultiFuse needs two or more shapes (Shapes = [a, b]).
+- Filleting: arredonda(obj, 10, arestas(obj, eixo="y", z=95)) creates a radius-10 fillet on edges parallel to Y at z=95. Use arestas(obj, eixo=..., x=/y=/z=...) to find edge numbers by position. Use the returned object as Base in the next step.
+- For a centered hole in a cylinder, place both cylinders at x=0, y=0 (omit x and y).
+- To rotate around X or Y, use obj.Placement.Rotation = App.Rotation(Vector(1, 0, 0), 90).
+""")
 
-PLAN_NOTE_LOCAL = ("[Modo Planejar] Não altere a peça. Use só get_document"
-                   " para ler, explique e proponha os passos.\n\n")
+PLAN_NOTE_LOCAL = (tr('[Plan mode] Do not change the part. Use only get_document to inspect it, then explain and propose steps.\n\n'))
 
-CONTEXT_MARK = "\n--- pedido ---\n"   # separa o contexto automático do texto do usuário
+CONTEXT_MARK = "\n--- pedido ---\n"   # Separate automatic context from user text.
 
-NUDGE_SHOWED_CODE = ("Você mostrou código em vez de executar. Chame a ferramenta run_python com esse "
-                     "código agora. Não mostre código ao usuário.")
-NUDGE_VERIFY = ("Antes de terminar: a verificação da peça acusou {problemas}. Corrija com run_python "
-                "(sem recriar o que já está certo). Se for de propósito, explique ao usuário em uma linha.")
-NUDGE_VERIFY_AGAIN = ("Nada mudou: você não chamou run_python desde o aviso, e a peça continua com {problemas}. "
-                      "Chame run_python agora com o código que corrige isso. Não diga que corrigiu sem executar. "
-                      "Se for de propósito, explique ao usuário em uma linha, sem dizer que corrigiu.")
-NUDGE_DO_IT = ("Você disse o que ia fazer, mas não executou nada. Chame run_python agora para fazer isso "
-               "(não anuncie de novo: execute). Se já terminou tudo o que o usuário pediu, responda só com o "
-               "resumo final.")
+NUDGE_SHOWED_CODE = (tr('You showed code instead of executing it. Call run_python with that code now. Do not show code to the user.'))
+NUDGE_VERIFY = (tr('Before you finish: the part verification found {problemas}. Correct that with run_python while keeping the work that is already correct. If the result is intentional, explain why in one line.'))
+NUDGE_VERIFY_AGAIN = (tr('Nothing changed. You have not called run_python since the warning, and the part still has {problemas}. Call run_python now with the correction. Only say that you corrected it after actually doing so. If this is intentional, explain why in one line.'))
+NUDGE_DO_IT = (tr('You described an action without executing it. Call run_python to carry it out now. If you already completed all the requested work, give only the final summary.'))
 
 _PROMISE = re.compile(
     r"\b(vou|irei|vamos)\s+(agora\s+|então\s+|primeiro\s+|em seguida\s+)?"
     r"(criar|fazer|adicionar|cortar|arredondar|furar|unir|juntar|posicionar|ajustar|aplicar|remover|abrir|"
     r"montar|gerar|construir|colocar|recortar|subtrair|desenhar|modelar|corrigir|refazer|executar|rodar)\b"
-    r"|\b(now i will|now i'll|next,? i will|next,? i'll|let me now)\b", re.I)
-_OFFER = re.compile(r"\b(se quiser|se preferir|posso|quer que|deseja|gostaria)\b", re.I)
-_DONE = re.compile(r"\b(pronto|conclu[ií]d|finaliz|terminei|feito)\b", re.I)
+    r"|\b(now i will|now i'll|next,? i will|next,? i'll|let me now)\b"
+    r"|\b(i will|i'll|let me)\s+(create|make|add|cut|drill|fillet|join|adjust|remove|build|model|fix|run)\b",
+    re.I)
+_OFFER = re.compile(r"\b(se quiser|se preferir|posso|quer que|deseja|gostaria|if you want|if you'd like|would you like|i can)\b", re.I)
+_DONE = re.compile(r"\b(pronto|conclu[ií]d|finaliz|terminei|feito|done|finished|completed)\b", re.I)
 
 
 def announces_action(text):
-    """O texto final termina prometendo uma ação ("Agora vou criar a abertura...") sem ter executado?
-    Modelos pequenos fazem muito isso e encerram a vez. Ofertas ("se quiser, posso...") não contam."""
+    """Detect a promised action without execution. Ignore optional offers."""
     tail = (text or "").strip()[-260:]
     if not tail or _OFFER.search(tail):
         return False
@@ -86,52 +82,44 @@ def announces_action(text):
     return bool(m) and not _DONE.search(last)
 
 
-NUDGE_TOO_LONG = ("Sua resposta passou do limite de tamanho e foi cortada, então nada foi executado. "
-                  "Divida o trabalho em etapas: chame run_python agora só com a PRÓXIMA etapa que ainda falta "
-                  "(no máximo 40 linhas; não refaça o que já foi criado). Depois faça as próximas etapas em "
-                  "chamadas separadas; os objetos e as variáveis continuam existindo entre as chamadas.")
-NUDGE_THINK_LESS = ("Seu raciocínio passou do limite de tamanho e foi cortado antes de você responder, então "
-                    "nada foi executado. Pense menos: responda direto ou chame run_python agora com a próxima "
-                    "etapa que ainda falta (no máximo 40 linhas).")
-NUDGE_BAD_CALL = ("Sua última chamada de ferramenta veio errada ({erro}). Chame de novo com argumentos "
-                  "JSON válidos, por exemplo {exemplo}.")
+NUDGE_TOO_LONG = (tr('Your response was cut off at the length limit, so nothing ran. Split the work into steps. Call run_python now with only the next unfinished step, using at most 40 lines. Continue with separate calls. Objects and variables persist between calls.'))
+NUDGE_THINK_LESS = (tr('You reached the reasoning limit before responding, so nothing ran. Respond directly or call run_python with the next unfinished step, using at most 40 lines.'))
+NUDGE_BAD_CALL = (tr('Your last tool call was invalid ({erro}). Try again with valid JSON arguments, for example {exemplo}.'))
 
 # ---------------------------------------------------------------------------
-# ferramentas
+# Tool schemas
 # ---------------------------------------------------------------------------
 
 _RUN_PYTHON = {"type": "function", "function": {
     "name": "run_python",
-    "description": ("Executa código Python dentro do FreeCAD (documento ativo em doc). Use para criar "
-                    "ou alterar a peça. Devolve a saída de print, erros e a verificação da peça."),
+    "description": (tr('Run Python inside FreeCAD, with the active document in doc. Use this to create or modify the part. Returns printed output, errors, and part verification.')),
     "parameters": {"type": "object", "properties": {
-        "code": {"type": "string", "description": "Código Python completo. Use param() e liga() para as medidas."},
-        "resumo": {"type": "string", "description": "O que este passo faz, em até 6 palavras."}},
+        "code": {"type": "string", "description": tr('Complete Python code. Use param() and liga() for dimensions.')},
+        "resumo": {"type": "string", "description": tr('Describe what this step does in at most six words.')}},
         "required": ["code"]}}}
 
 _GET_DOCUMENT = {"type": "function", "function": {
     "name": "get_document",
-    "description": ("Mostra o documento: parâmetros da planilha, objetos (tipo, visível, medidas, erros) e a "
-                    "seleção. Com objeto, lista as faces e arestas numeradas desse objeto."),
+    "description": (tr('Inspect the document: spreadsheet parameters, objects (type, visibility, dimensions, and errors), and selection. With objeto, list the numbered faces and edges of that object.')),
     "parameters": {"type": "object", "properties": {
-        "objeto": {"type": "string", "description": "Nome de um objeto para ver em detalhe (opcional)."}},
+        "objeto": {"type": "string", "description": tr('Optional name of the object to inspect in detail.')}},
         "required": []}}}
 
 _SET_PARAMETER = {"type": "function", "function": {
     "name": "set_parameter",
-    "description": "Muda (ou cria) uma medida da planilha Parametros e recalcula a peça.",
+    "description": tr('Change or create a dimension in the Parametros spreadsheet and recompute the part.'),
     "parameters": {"type": "object", "properties": {
-        "nome": {"type": "string", "description": "Alias do parâmetro, ex.: largura"},
-        "valor": {"type": "string", "description": "Novo valor, ex.: '45 mm', '30 deg' ou '6'"},
-        "descricao": {"type": "string", "description": "Descrição curta (só ao criar)."}},
+        "nome": {"type": "string", "description": tr('Parameter alias, for example width.')},
+        "valor": {"type": "string", "description": tr("New value, for example '45 mm', '30 deg', or '6'.")},
+        "descricao": {"type": "string", "description": tr('Short description used when creating the parameter.')}},
         "required": ["nome", "valor"]}}}
 
 _VIEW_SCREENSHOT = {"type": "function", "function": {
     "name": "view_screenshot",
-    "description": "Tira uma foto da vista 3D enquadrada, para conferir a peça visualmente.",
+    "description": tr('Capture a framed 3D view to visually check the part.'),
     "parameters": {"type": "object", "properties": {
         "vista": {"type": "string", "enum": ["isometrica", "frente", "topo", "direita"],
-                  "description": "Direção da vista (padrão: isometrica)."}},
+                  "description": tr('View direction (defaults to isometrica).')}},
         "required": []}}}
 
 MUTATING = {"run_python", "set_parameter"}
@@ -143,7 +131,7 @@ EXAMPLES = {"run_python": '{"code": "caixa = doc.addObject(\\"Part::Box\\", \\"C
 
 
 def tool_schemas(vision=False):
-    """Lista fixa por conversa (mudar a lista invalida o cache de prompt do Ollama)."""
+    """Return fixed tool schemas for the conversation to preserve the Ollama prompt cache."""
     tools = [_RUN_PYTHON, _GET_DOCUMENT, _SET_PARAMETER]
     if vision:
         tools.append(_VIEW_SCREENSHOT)
@@ -182,22 +170,22 @@ def resolve_tool(name, allowed):
 
 
 def parse_args(raw):
-    """Argumentos de uma chamada -> (dict, "") ou (None, motivo). Tolera os erros típicos de modelos
-    pequenos: cercas ```json, quebras de linha cruas dentro de strings, vírgula sobrando, JSON
-    duplamente codificado e dict no formato Python."""
+    """Return (arguments, error). Accept Markdown fences, raw line breaks, trailing commas,
+    double-encoded JSON, and Python dicts.
+    """
     if isinstance(raw, dict):
         return raw, ""
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}, ""
     if not isinstance(raw, str):
-        return None, f"argumentos do tipo {type(raw).__name__}"
+        return None, tr('arguments of type {0}', type(raw).__name__)
     s = raw.strip()
     m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", s, re.S)
     if m:
         s = m.group(1)
     for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):
         try:
-            value = json.loads(cand, strict=False)   # strict=False aceita \n cru dentro de strings
+            value = json.loads(cand, strict=False)   # strict=False tolerates raw line breaks in strings.
         except ValueError:
             continue
         if isinstance(value, str):
@@ -213,7 +201,7 @@ def parse_args(raw):
             return value, ""
     except (ValueError, SyntaxError):
         pass
-    return None, "JSON inválido"
+    return None, tr('invalid JSON')
 
 
 def _looks_like_python(s):
@@ -225,22 +213,22 @@ def _clean_code(code):
     m = re.match(r"^\s*```(?:python|py)?\s*\n(.*?)\n?```\s*$", code, re.S)
     if m:
         code = m.group(1)
-    if "\n" not in code and "\\n" in code:          # modelo escapou duas vezes
+    if "\n" not in code and "\\n" in code:          # The model escaped the contents twice.
         code = code.replace("\\n", "\n").replace('\\"', '"').replace("\\t", "    ")
     return code
 
 
 def normalize_call(name, raw_args, allowed):
-    """-> (ferramenta | None, args, erro). erro != "" quer dizer: não executar, devolver o erro."""
+    """Return (tool, args, error). An error prevents the call from running."""
     tool = resolve_tool(name, allowed)
     if not tool:
-        return None, {}, f"a ferramenta '{name}' não existe; use uma destas: {', '.join(sorted(allowed))}"
+        return None, {}, tr("The tool '{0}' does not exist. Use one of: {1}", name, ', '.join(sorted(allowed)))
     args, err = parse_args(raw_args)
     if args is None:
         if tool == "run_python" and isinstance(raw_args, str) and _looks_like_python(raw_args):
             args = {"code": raw_args}
         else:
-            return tool, {}, f"argumentos inválidos ({err})"
+            return tool, {}, tr('invalid arguments ({0})', err)
     for wrapper in ("arguments", "parameters", "args", "input"):
         if set(args) == {wrapper}:
             inner, _ = parse_args(args[wrapper])
@@ -264,7 +252,7 @@ def normalize_call(name, raw_args, allowed):
             canon[key] = json.dumps(canon[key]) if isinstance(canon[key], (list, dict)) else str(canon[key])
     missing = [k for k in REQUIRED[tool] if not str(canon.get(k, "")).strip()]
     if missing:
-        return tool, canon, f"faltou o campo {missing[0]}"
+        return tool, canon, tr('Missing field {0}', missing[0])
     return tool, canon, ""
 
 
@@ -279,15 +267,13 @@ _XML_PARAM = re.compile(r"<parameter=([\w\-]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
 def _xml_calls(text):
-    """Formato estilo Qwen3-Coder/Qwen3.5 que às vezes vaza como texto:
-    <function=run_python><parameter=code>...</parameter></function>
-    e o do Llama 3.x (ferramenta própria): <function=run_python>{"code": "..."}</function>"""
+    """Parse textual tool calls from Qwen3-Coder, Qwen3.5, and Llama 3.x."""
     out = []
     for m in _XML_CALL.finditer(text or ""):
         params = _XML_PARAM.findall(m.group(2))
         if params:
             args = {k: v for k, v in params}
-        else:                                         # corpo em JSON (Llama 3.x)
+        else:                                         # Llama 3.x uses a JSON body.
             obj, _ = parse_args(m.group(2).strip())
             args = obj if isinstance(obj, dict) else {}
             inner = args.get("arguments", args.get("parameters")) if "name" in args else None
@@ -299,7 +285,7 @@ def _xml_calls(text):
 
 
 def extract_text_calls(text, allowed):
-    """Chamadas que o modelo escreveu como texto (o servidor não reconheceu). -> (calls, texto_limpo)"""
+    """Extract tool calls the server missed and return the remaining text."""
     calls = []
     cleaned = text or ""
     for whole, name, args in _xml_calls(cleaned):
@@ -327,39 +313,40 @@ def extract_text_calls(text, allowed):
     return calls, cleaned.strip()
 
 
-_CODE_WORD = re.compile(r"c[óo]digo|\bscript|\bmacro|\bpython\b|snippet", re.I)
+_CODE_WORD = re.compile(r"c[óo]digo|\bcode\b|\bscript|\bmacro|\bpython\b|snippet", re.I)
 _SEE_VERB = re.compile(r"\b(mostr|exib|escrev|ensin|explic|imprim)\w*|\bme (d[êáa]|pass[ae]|mand[ae])\b|"
-                       r"\bver\b|\bveja\b|\bcomo (seria|fica|ficaria|[ée]|fa[çz]o)\b", re.I)
-_RUN_VERB = re.compile(r"\b(execut|rod[ae]\b|rodar|aplic)\w*", re.I)
+                       r"\bver\b|\bveja\b|\bcomo (seria|fica|ficaria|[ée]|fa[çz]o)\b|"
+                       r"\b(show|display|print|write|see|explain)\b", re.I)
+_RUN_VERB = re.compile(r"\b(execut|rod[ae]\b|rodar|aplic|run\b|apply\b)\w*", re.I)
 
 
 def asks_to_see_code(prompt):
-    """O usuário pediu para VER código ("mostre o código para..."): aí o bloco ``` da resposta é a
-    resposta, não uma chamada esquecida, e não pode ser executado sozinho."""
+    """Detect requests to show code so a displayed code block is not executed."""
     p = (prompt or "").split(CONTEXT_MARK)[-1]
     return bool(_CODE_WORD.search(p) and _SEE_VERB.search(p) and not _RUN_VERB.search(p))
 
 
 _INTENT = re.compile(r"prop[óo]sit|intencional|separad|como (voc[êe] )?pediu|j[áa] (existia|estava)|"
-                     r"mantive|mantenho|deixei", re.I)
-_CLAIM = re.compile(r"corrig|consert|arrum|resolv|ajustei|pronto|feito", re.I)
+                     r"mantive|mantenho|deixei|intentional|on purpose|as requested|already existed|kept separate", re.I)
+_CLAIM = re.compile(r"corrig|consert|arrum|resolv|ajustei|pronto|feito|\b(fixed|corrected|resolved|done)\b", re.I)
 
 
 def explains_warning(text):
-    """Resposta (sem chamar ferramenta) ao aviso da verificação: explicação honesta ("é de propósito",
-    "ficam separadas") é aceita; "corrigi"/"pronto" sem executar nada, ou resposta vazia, não."""
+    """Accept an explanation for a deliberate geometry warning. Reject an empty answer or a
+    claim of fixing it without a tool call.
+    """
     t = (text or "").strip()
     return bool(t) and (bool(_INTENT.search(t)) or not _CLAIM.search(t))
 
 
 def warning_items(warn):
-    """"a; b; N peças...; se o pedido..." -> itens (a dica "se ..." fica junto do item anterior)."""
+    """Split a warning into items, retaining any conditional hint with its item."""
     out = []
     for part in (warn or "").split("; "):
         part = part.strip()
         if not part:
             continue
-        if out and part.startswith("se "):
+        if out and part.startswith(("se ", "if ")):
             out[-1] += "; " + part
         else:
             out.append(part)
@@ -367,9 +354,9 @@ def warning_items(warn):
 
 
 def new_warnings(warn, baseline):
-    """Só os problemas que não existiam no começo do turno ("nenhuma peça visível" sempre conta)."""
+    """Return new warnings. A missing visible part always counts."""
     old = set(baseline or ())
-    return "; ".join(p for p in warning_items(warn) if p not in old or p == "nenhuma peça visível")
+    return "; ".join(p for p in warning_items(warn) if p not in old or p in ("nenhuma peça visível", tr('no visible part')))
 
 
 def showed_code_instead_of_calling(text):
@@ -377,13 +364,12 @@ def showed_code_instead_of_calling(text):
 
 
 def code_from_text(text):
-    """Bloco ```python com código do FreeCAD que o modelo "mostrou" em vez de executar.
-    -> (código, texto_sem_os_blocos). Modelos pequenos fazem isso muito (qwen2.5:7b)."""
+    """Extract an unexecuted FreeCAD Python block and return the remaining text."""
     every = list(re.finditer(r"```(?:python|py)?[ \t]*\n(.*?)```", text or "", re.S))
     blocks = [m for m in every if _looks_like_python(m.group(1))]
     if not blocks:
         return "", text or ""
-    code = blocks[-1].group(1).strip()          # o último costuma ser a versão corrigida
+    code = blocks[-1].group(1).strip()          # The last block is usually the corrected version.
     cleaned = text
     for m in every:
         cleaned = cleaned.replace(m.group(0), "")
@@ -391,13 +377,12 @@ def code_from_text(text):
 
 
 class HideTags:
-    """Esconde chamadas de ferramenta que vazam como texto (<tool_call>…</tool_call>,
-    <function=…>…</function>) enquanto o texto chega aos pedaços; elas são executadas no fim do passo."""
+    """Hide textual tool calls while streaming. The runner handles them at the end of the step."""
 
     PAIRS = (("<tool_call>", "</tool_call>"), ("<function=", "</function>"))
 
     def __init__(self):
-        self.close = None          # fechamento esperado quando está dentro de um bloco
+        self.close = None          # Track the closing tag for the current block.
         self.pending = ""
 
     def feed(self, s):
@@ -430,7 +415,7 @@ class HideTags:
 
 
 class FenceFilter:
-    """Esconde blocos ``` enquanto o texto chega aos pedaços (no modo Agente o usuário não vê código)."""
+    """Hide fenced code blocks while streaming an Agent-mode response."""
 
     def __init__(self):
         self.inside = False
@@ -464,8 +449,7 @@ class FenceFilter:
 # ---------------------------------------------------------------------------
 
 class NdjsonStream:
-    """Ollama /api/chat com stream=true: uma linha JSON por pedaço.
-    Eventos: ("think", s) ("text", s) ("tool", {id,name,arguments}) ("done", info) ("error", msg)."""
+    """Parse Ollama /api/chat NDJSON into reasoning, text, tool, done, and error events."""
 
     def __init__(self):
         self.buf = b""
@@ -489,7 +473,7 @@ class NdjsonStream:
         try:
             ev = json.loads(line.decode("utf-8", "replace"))
         except ValueError:
-            return [("error", "resposta inválida do servidor: " + line[:200].decode("utf-8", "replace"))]
+            return [("error", tr('invalid server response: ') + line[:200].decode("utf-8", "replace"))]
         if not isinstance(ev, dict):
             return []
         if ev.get("error"):
@@ -517,8 +501,9 @@ class NdjsonStream:
 
 
 class SseStream:
-    """OpenAI /v1/chat/completions com stream=true (LM Studio, llama.cpp, vLLM, Ollama /v1).
-    Os argumentos das ferramentas chegam em pedaços de string por índice; só são emitidos no fim."""
+    """Parse streaming OpenAI-compatible /v1/chat/completions responses. Emit assembled tool
+    arguments when the stream ends.
+    """
 
     def __init__(self):
         self.buf = b""
@@ -592,8 +577,7 @@ class SseStream:
 
 
 class ThinkSplitter:
-    """Separa <think>...</think> que vem misturado no conteúdo (servidores que não separam o
-    raciocínio). Aguenta a tag partida entre dois pedaços."""
+    """Separate inline reasoning even if a tag spans two chunks."""
 
     def __init__(self, inside=False):
         self.inside = inside
@@ -630,24 +614,24 @@ class ThinkSplitter:
 
 
 # ---------------------------------------------------------------------------
-# histórico
+# History
 # ---------------------------------------------------------------------------
 
 def truncate(text, limit=1800):
-    """Corta no meio (o fim de um traceback é o que importa)."""
+    """Truncate in the middle to retain the end of a traceback."""
     text = text or ""
     if len(text) <= limit:
         return text
     head = int(limit * 0.6)
     tail = limit - head
     cut = len(text) - head - tail
-    return f"{text[:head]}\n…[{cut} caracteres cortados]…\n{text[-tail:]}"
+    return tr('{0}\n…[{1} characters omitted]…\n{2}', text[:head], cut, text[-tail:])
 
 
 def estimate_tokens(messages):
     total = 0
     for m in messages:
-        # o raciocínio volta ao servidor (to_ollama) e os modelos com thinking o renderizam
+        # Ollama retains the reasoning field for models that consume it.
         total += 6 + (len(m.get("content") or "") + len(m.get("thinking") or "")) // 3
         for c in m.get("tool_calls") or []:
             args = c.get("arguments")
@@ -657,10 +641,10 @@ def estimate_tokens(messages):
 
 
 def compact(messages, budget):
-    """Encolhe o histórico até caber em `budget` tokens, sem deixar tool_calls sem resposta.
-    0) tira o raciocínio ("thinking") de todas as respostas, menos da última;
-    1) turnos antigos viram só (pedido do usuário, resposta final), sem imagens nem ferramentas;
-    2) apaga os turnos antigos mais velhos; 3) no turno atual, esvazia resultados antigos."""
+    """Trim history to the token budget without separating tool calls from results. Drop older
+    reasoning, summarize older turns, remove the oldest turns, then shorten old results in
+    the current turn.
+    """
     if estimate_tokens(messages) <= budget or len(messages) < 3:
         return messages
     last = max((i for i, m in enumerate(messages) if m["role"] == "assistant"), default=-1)
@@ -693,14 +677,14 @@ def compact(messages, budget):
     if estimate_tokens(out) > budget:
         tool_idx = [i for i, m in enumerate(out) if m["role"] == "tool"]
         for i in tool_idx[:-2]:
-            out[i] = dict(out[i], content="[resultado antigo omitido para caber na memória do modelo]")
+            out[i] = dict(out[i], content=tr('[Older tool result omitted to fit the model’s context]'))
     return out
 
 
 # ---------------------------------------------------------------------------
-# formatos de mensagem por servidor
+# Server-specific message formats
 # ---------------------------------------------------------------------------
-# formato interno:
+# Internal format:
 #   {"role": "user", "content": str, "images": [b64...]}
 #   {"role": "assistant", "content": str, "thinking": str, "tool_calls": [{"id","name","arguments": dict}]}
 #   {"role": "tool", "tool_call_id": str, "name": str, "content": str}
@@ -769,8 +753,8 @@ def openai_body(model, messages, tools, think, cfg):
             "max_tokens": int(cfg.get("num_predict", 1536)),
             "stream_options": {"include_usage": True}}
     if think is False and "qwen3" in model.lower():
-        # soft switch do Qwen3 no prompt de sistema (fixo: vale em todos os passos e não quebra o
-        # cache); sem sistema, no último pedido do usuário. llama.cpp/vLLM também leem o kwarg.
+        # Set Qwen3's soft switch in the system prompt to preserve the cache across steps.
+        # Without a system message, use the last user message. llama.cpp and vLLM also read the keyword argument.
         idx = next((i for i in range(len(msgs) - 1, -1, -1)
                     if msgs[i]["role"] == "user" and isinstance(msgs[i]["content"], str)), None)
         if msgs and msgs[0]["role"] == "system" and isinstance(msgs[0]["content"], str):
@@ -784,11 +768,11 @@ def openai_body(model, messages, tools, think, cfg):
 
 
 # ---------------------------------------------------------------------------
-# modelos
+# Model capabilities
 # ---------------------------------------------------------------------------
 
 def model_info(name, show):
-    """Resumo do /api/show do Ollama."""
+    """Summarize Ollama /api/show model metadata."""
     caps = set(show.get("capabilities") or [])
     think = show.get("thinking")
     values = think.get("values") if isinstance(think, dict) else None
@@ -802,27 +786,31 @@ def model_info(name, show):
 
 
 def think_param(info, mode, plan):
-    """Valor do campo "think" (None = não mandar). mode: off | on | auto (auto = só no Planejar)."""
+    """Return Ollama's think setting, or None to omit it. Auto only enables thinking in Plan
+    mode.
+    """
     values = info.get("thinking") or []
     if not values:
         return None
     levels = [v for v in values if isinstance(v, str)]
-    if levels:                                           # níveis: gpt-oss (low/medium/high), qwen3.8 (False/low/…/xhigh)
+    if levels:                                           # Reasoning levels: gpt-oss (low/medium/high) and qwen3.8 (False/low/…/xhigh).
         wants = mode == "on" or (mode == "auto" and plan)
-        if not wants and False in values:                # dá para desligar de verdade (qwen3.8)
+        if not wants and False in values:                # qwen3.8 can disable thinking.
             return False
         if not wants:
             return "low" if "low" in levels else levels[0]
         if mode == "on":
             return "high" if "high" in levels else ("xhigh" if "xhigh" in levels else levels[-1])
         return "medium" if "medium" in levels else levels[len(levels) // 2]
-    if all(v is True for v in values):                   # só sabe pensar (ex.: qwen3:4b 2507)
+    if all(v is True for v in values):                   # Some models always reason (for example, qwen3:4b 2507).
         return True
     return mode == "on" or (mode == "auto" and plan)
 
 
 def openai_think(mode, plan):
-    """Servidor OpenAI-compatível não diz se o modelo pensa: decide só pela opção Raciocínio."""
+    """Use the reasoning preference for OpenAI-compatible servers that do not report model
+    capabilities.
+    """
     return mode == "on" or (mode == "auto" and plan)
 
 
@@ -830,7 +818,7 @@ PREFERRED = ("qwen3:8b", "qwen2.5:7b", "qwen3:4b-instruct", "qwen2.5:3b", "llama
 
 
 def rank_models(infos):
-    """Modelos com ferramentas, do mais recomendado para este tipo de máquina ao menos."""
+    """Rank models that support tools."""
     def score(i):
         pref = next((n for n, p in enumerate(PREFERRED) if i["name"].startswith(p)), len(PREFERRED))
         only_thinks = bool(i["thinking"]) and all(v is True for v in i["thinking"])
@@ -841,8 +829,8 @@ def rank_models(infos):
 def model_label(info):
     bits = [info.get("size") or ""]
     if info["thinking"] and all(v is True for v in info["thinking"]):
-        bits.append("sempre pensa, lento")
+        bits.append(tr('always reasons, slow'))
     if info["vision"]:
-        bits.append("vê imagens")
+        bits.append(tr('supports images'))
     bits = [b for b in bits if b]
     return info["name"] + (f"  ({', '.join(bits)})" if bits else "")

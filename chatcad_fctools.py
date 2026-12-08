@@ -1,6 +1,8 @@
-"""Ferramentas do provedor local, executadas direto no FreeCAD (thread da interface).
-Sem MCP: o modelo chama run_python / get_document / set_parameter / view_screenshot e o
-painel executa aqui. Funciona também no freecadcmd (sem interface) para os testes."""
+"""Run local agent tools on FreeCAD's GUI thread. These tools also work in freecadcmd for tests
+without a GUI.
+"""
+
+from chatcad_i18n import tr
 
 import contextlib
 import io
@@ -28,8 +30,8 @@ except ImportError:
 import chatcad_llm as L
 
 SHEET = "Parametros"
-CODE_TIMEOUT = 120         # s; só vale para laços em Python, não interrompe uma operação OCC longa
-MAX_LINES = 3_000_000      # linhas de Python do agente por passo (~2-5 s de laço puro)
+CODE_TIMEOUT = 120         # Seconds. Applies to Python loops, not long native OCC operations.
+MAX_LINES = 3_000_000      # Maximum agent Python lines per step
 DIM_PROPS = ("Length", "Width", "Height", "Radius", "Radius1", "Radius2", "Angle", "Size",
              "Thickness", "Value")
 PLACEMENT_KEYS = {"x": "Placement.Base.x", "y": "Placement.Base.y", "z": "Placement.Base.z",
@@ -40,13 +42,13 @@ EXPR_WORDS = {"mm", "cm", "m", "km", "um", "in", "ft", "deg", "rad", "gon", "pi"
 NO_HIDE_LINKS = {"AttachmentSupport", "Support", "ExpressionEngine", "Group", "Origin"}
 PROTECTED = {"App", "FreeCAD", "Gui", "FreeCADGui", "Part", "Vector", "math", "doc", "param", "liga", "sel",
              "arestas", "arredonda"}
-AGENT_PREFIX = "<agente-"  # nome de "arquivo" do código de cada passo: <agente-1>, <agente-2>...
+AGENT_PREFIX = "<agente-"  # Synthetic filename prefix for agent code in tracebacks
 ANGLE_WORDS = r"(^|_)(ang|angulo|angle|grau|graus|inclinacao|rotacao)\d*(_|$)"
 _runs = itertools.count(1)
 
 
 # ---------------------------------------------------------------------------
-# utilidades
+# Utilities
 # ---------------------------------------------------------------------------
 
 def make_alias(nome):
@@ -60,13 +62,13 @@ def make_alias(nome):
 def default_unit(alias):
     if re.match(r"^(n|num|numero|qtd|quant|quantidade)(_|$)", alias):
         return ""
-    if re.search(ANGLE_WORDS, alias):         # palavra inteira: "espessura_flange" não é ângulo
+    if re.search(ANGLE_WORDS, alias):         # Match whole words so an alias containing a unit name still works.
         return "deg"
     return "mm"
 
 
 def _num_text(v):
-    """Número com precisão total (":g" corta em 6 dígitos: 1250.125 virava 1250.12)."""
+    """Format at full precision rather than truncating with the default g precision."""
     if isinstance(v, bool):
         v = int(v)
     if isinstance(v, float) and v.is_integer() and abs(v) < 1e15:
@@ -75,7 +77,7 @@ def _num_text(v):
 
 
 def cell_text(valor, alias, unidade=None):
-    """Conteúdo de célula para param()/set_parameter: sempre uma expressão ("=40 mm")."""
+    """Return spreadsheet content as an expression, such as "=40 mm"."""
     if isinstance(valor, bool):
         valor = int(valor)
     if isinstance(valor, (int, float)):
@@ -83,12 +85,12 @@ def cell_text(valor, alias, unidade=None):
         return f"={_num_text(valor)} {unit}".rstrip()
     s = str(valor).strip().replace("°", " deg")
     if not s:
-        raise ValueError("valor vazio")
+        raise ValueError(tr('empty value'))
     if s.startswith("="):
         return s
     if re.fullmatch(r"-?\d+(?:[.,]\d+)?", s):
         return cell_text(float(s.replace(",", ".")), alias, unidade)
-    return "=" + re.sub(r"(\d),(\d)", r"\1.\2", s)    # "45 mm", "30 deg", "largura / 2"
+    return "=" + re.sub(r"(\d),(\d)", r"\1.\2", s)    # Examples: "45 mm", "30 deg", "width / 2"
 
 
 def _num(v):
@@ -96,7 +98,7 @@ def _num(v):
 
 
 def _fmt_q(v):
-    """Sem vírgula decimal do locale ("60,00 mm" confunde o modelo): 60 mm, 30 deg, 6."""
+    """Format with a decimal point so the model can read values consistently."""
     if hasattr(v, "Value") and hasattr(v, "Unit"):
         try:
             units = App.Units
@@ -112,42 +114,34 @@ def _fmt_q(v):
 
 
 def _err_text(e):
-    """FreeCADError às vezes traz um dict em args[0]."""
+    """FreeCADError sometimes supplies a dict in args[0]."""
     if e.args and isinstance(e.args[0], dict):
         return e.args[0].get("sErrMsg") or str(e.args[0])
     return str(e) or type(e).__name__
 
 
-_PLACEMENT_HINT = ("Placement recebe App.Placement(App.Vector(x, y, z), App.Rotation()); para só mover use "
-                   "obj.Placement.Base = App.Vector(x, y, z) (números) ou liga(obj, x=\"...\", y=\"...\", z=\"...\") "
-                   "para seguir os parâmetros")
+_PLACEMENT_HINT = (tr('Set Placement to App.Placement(App.Vector(x, y, z), App.Rotation()). To translate without rotating, use obj.Placement.Base = App.Vector(x, y, z) with numbers, or liga(obj, x="...", y="...", z="...") to follow parameters.'))
 
-ERROR_HINTS = (   # mensagens do OCC/FreeCAD -> dica curta em português para o modelo pequeno
-    ("Not enough shape objects linked", "Part::MultiFuse precisa de 2 ou mais formas em Shapes; "
-                                        "com uma só, ligue direto em Tool (peca.Tool = furo)"),
-    ("graph must be a DAG", "dependência circular: um objeto aponta para ele mesmo (Base/Tool)"),
-    ("Base shape is null", "a Base está vazia ou aponta para o próprio objeto"),
-    ("Tool shape is null", "a Tool está vazia ou aponta para o próprio objeto"),
-    ("command not done", "a booleana falhou: a ferramenta precisa atravessar a peça; deixe-a 1 mm "
-                         "mais alta/comprida que a peça e confira a posição"),
-    ("Resulting shape is null", "a operação não sobrou nada: confira medidas e posições"),
-    ("Linked shape object is empty", "um objeto ligado está vazio; confira Base/Tool/Shapes"),
-    # erros de Python que modelos pequenos repetem (vistos com o qwen3:8b montando um suporte)
-    ("three floats, tuple or Vector expected", "Vector/Placement só aceitam números, nunca texto. Use os "
-                                               "números direto (App.Vector(0, 37, 0)) ou, para seguir os "
-                                               "parâmetros, liga(obj, x=\"largura - margem\", y=\"...\", z=\"...\")"),
-    ("matrix or placement expected", _PLACEMENT_HINT),          # App.Placement(...) com argumentos errados
+ERROR_HINTS = (   # Hints for errors returned by OCC and FreeCAD.
+    ("Not enough shape objects linked", tr('Part::MultiFuse needs at least two shapes in Shapes. For a single shape, assign it directly to Tool (peca.Tool = furo).')),
+    ("graph must be a DAG", tr('Circular dependency: an object points to itself through Base or Tool.')),
+    ("Base shape is null", tr('Base is empty or points to the object itself.')),
+    ("Tool shape is null", tr('Tool is empty or points to the object itself.')),
+    ("command not done", tr('The Boolean operation failed. The tool must pass through the part. Make it 1 mm taller or longer and check its position.')),
+    ("Resulting shape is null", tr('The operation left an empty shape. Check the dimensions and positions.')),
+    ("Linked shape object is empty", tr('A linked object is empty. Check Base, Tool, and Shapes.')),
+    # Common Python errors from local models.
+    ("three floats, tuple or Vector expected", tr('Vector and Placement need numbers. Use App.Vector(0, 37, 0), or use liga(obj, x="width - margin", y="...", z="...") to follow parameters.')),
+    ("matrix or placement expected", _PLACEMENT_HINT),          # App.Placement(...) with invalid arguments
     ("must be 'matrix' or 'placement'", _PLACEMENT_HINT),       # obj.Placement = App.Vector(...)
-    ("has no attribute 'Radius'", "se for arredondamento: Part::Fillet não tem Radius; o raio vai em Edges: "
-                                  "f.Base = obj; f.Edges = [(numero_da_aresta, raio, raio), ...] (números das "
-                                  "arestas: get_document com objeto=\"Nome\")"),
+    ("has no attribute 'Radius'", tr('Part::Fillet has no Radius property. Set the radius in Edges: f.Base = obj; f.Edges = [(edge_number, radius, radius), ...]. Get the edge numbers with get_document and objeto="Name".')),
 )
 
 
 def error_hint(msg):
     for key, hint in ERROR_HINTS:
         if key.lower() in (msg or "").lower():
-            return f" -> Dica: {hint}"
+            return tr(' -> Tip: {0}', hint)
     return ""
 
 
@@ -167,23 +161,22 @@ def object_error(o):
         reason = o.getStatusString()
     except Exception:
         reason = ""
-    return reason or ", ".join(states) or "erro"
+    return reason or ", ".join(states) or tr('error')
 
 
 class AgentTimeout(BaseException):
-    """Limite de linhas/tempo estourado. BaseException de propósito: o `except Exception` do código
-    do agente (padrão comum de "tentar de novo" em modelo pequeno) não engole o limite. Depois que o
-    rastreador levanta, o Python desliga o rastreamento; um `except:` puro ainda engole, então o
-    deadline também marca `fired` para o run_python recusar o passo."""
+    """Signal a line or time limit. Inherit from BaseException so a normal except Exception
+    cannot swallow it. The trace also records the timeout because a bare except can swallow
+    the exception and disable tracing.
+    """
 
 
 @contextlib.contextmanager
 def deadline(seconds, max_lines=3_000_000, prefix=AGENT_PREFIX):
-    """Interrompe laços infinitos no código do agente. Só os frames do agente são rastreados (custo
-    ~zero no resto), inclusive funções definidas em passos anteriores (<agente-1> chamada no
-    <agente-2>) e execute() de FeaturePython do agente durante o recálculo. Conta linhas executadas
-    E tempo: uma operação OCC lenta (ou o primeiro import de um módulo) não dispara o limite de
-    linhas; um `while True` dispara em poucos segundos. Devolve {"fired": bool}."""
+    """Track line count and time only in agent frames, including functions from earlier steps
+    and FeaturePython.execute during recompute. This limits Python loops without charging
+    individual OCC operations against the line limit. Return {"fired": bool}.
+    """
     end = time.monotonic() + seconds
     count = [0]
     state = {"fired": False}
@@ -193,7 +186,7 @@ def deadline(seconds, max_lines=3_000_000, prefix=AGENT_PREFIX):
             count[0] += 1
             if count[0] > max_lines or (count[0] % 1000 == 0 and time.monotonic() > end):
                 state["fired"] = True
-                raise AgentTimeout(f"o código rodou demais ({count[0]} linhas; laço infinito?)")
+                raise AgentTimeout(tr('The code ran too long ({0} lines). Check for an infinite loop.', count[0]))
         return local
 
     def tracer(frame, event, arg):
@@ -212,14 +205,15 @@ def short_traceback(e, filename):
     where = ""
     if frames:
         f = frames[-1]
-        where = f" (linha {f.lineno}: {(f.line or '').strip()[:140]})"
+        where = tr(' (line {0}: {1})', f.lineno, (f.line or '').strip()[:140])
     name = "TimeoutError" if isinstance(e, AgentTimeout) else type(e).__name__
     return f"{name}: {_err_text(e)}{where}"
 
 
 def find_alias(sh, nome):
-    """Alias que existe de fato na planilha para `nome` (em qualquer coluna). param() grava
-    "<alias>_p" quando o FreeCAD recusa o nome (unidades: h, l, t, s, g, m, min...)."""
+    """Find the existing spreadsheet alias in any column. param() appends _p when FreeCAD
+    rejects a reserved unit alias.
+    """
     if sh is None:
         return None
     base = make_alias(nome)
@@ -238,7 +232,7 @@ def _cell_col_row(cell):
 
 
 def _cell_unit(sh, alias):
-    """Unidade do valor atual da célula: "mm", "deg", "" (sem unidade) ou None (outra: usa o padrão)."""
+    """Return the cell's current unit (mm, deg, empty for unitless, or None for another unit)."""
     try:
         v = getattr(sh, alias)
     except Exception:
@@ -274,7 +268,7 @@ def _mtime(path):
 
 
 # ---------------------------------------------------------------------------
-# ferramentas
+# Tools
 # ---------------------------------------------------------------------------
 
 class FreeCADTools:
@@ -290,30 +284,32 @@ class FreeCADTools:
                 "liga": self.liga, "arestas": self.arestas, "arredonda": self.arredonda}
 
     def reset(self):
-        """Nova conversa: namespace limpo (variáveis do agente persistem entre passos de uma conversa)."""
+        """Reset the code namespace for a new chat. Variables persist across steps within a chat."""
         self.ns = {"__name__": "__main__", **self._fixed_ns()}
         self.turn = None
 
     def _restore_ns(self, snapshot):
-        """Passo desfeito: o namespace volta junto (sem isso `peca`/`furo` ficam apontando para objetos
-        que a transação apagou, e um param() recusado deixa a variável com o valor recusado)."""
+        """Restore the namespace after rollback so it does not retain deleted objects or
+        rejected parameter values.
+        """
         self.ns.clear()
         self.ns.update(snapshot)
 
-    # --- turno -----------------------------------------------------------------
+    # Turn state
     def begin_turn(self, user_text, backup=True, selection=True):
         words = [w for w in re.findall(r"[a-zA-ZÀ-ú0-9]+", user_text.split(L.CONTEXT_MARK)[-1])
                  if len(w) > 2][:4]
         active = App.ActiveDocument
         self.turn = {"slug": make_alias("-".join(words)).replace("_", "-")[:30] or "mudanca",
                      "backup": backup, "backed_up": False, "steps": [], "changed": False,
-                     "doc": active.Name if active else None,     # documento do turno (fixo)
-                     "docs": set(),                              # documentos que o turno mudou
-                     "selection": selection}                     # False: o usuário mandou ignorar a seleção
+                     "doc": active.Name if active else None,     # Pinned turn document
+                     "docs": set(),                              # Documents modified during the turn
+                     "selection": selection}                     # False when the user excludes the selection.
 
     def end_turn(self, save=True):
-        """Salva os documentos (que já tinham arquivo) que o turno mudou de fato. Não é o documento
-        ativo: o usuário pode ter trocado de aba enquanto o modelo pensava."""
+        """Save only existing files changed in this turn. The user may have switched tabs
+        during the turn.
+        """
         t = self.turn
         if not (t and t["changed"] and save):
             return ""
@@ -329,8 +325,8 @@ class FreeCADTools:
             except Exception as e:
                 errors.append(f"{os.path.basename(d.FileName)}: {_err_text(e)}")
         if errors:
-            return "Não consegui salvar o documento: " + "; ".join(errors)
-        return f"Documento salvo ({', '.join(saved)})." if saved else ""
+            return tr('Could not save the document: ') + "; ".join(errors)
+        return tr('Document saved ({0}).', ', '.join(saved)) if saved else ""
 
     def _ensure_doc(self):
         doc = App.ActiveDocument
@@ -341,7 +337,7 @@ class FreeCADTools:
         return doc
 
     def _turn_doc(self):
-        """Documento em que o agente trabalha neste turno: o que estava ativo no começo do turno."""
+        """Return the document that was active at the start of the turn."""
         t = self.turn
         name = t.get("doc") if t else None
         doc = App.listDocuments().get(name) if name else None
@@ -352,14 +348,15 @@ class FreeCADTools:
         return doc
 
     def _current_doc(self):
-        """Para leitura: o documento do turno, se ainda estiver aberto; senão o ativo."""
+        """Read the turn's document if it is still open, or fall back to the active document."""
         t = self.turn
         name = t.get("doc") if t else None
         return (App.listDocuments().get(name) if name else None) or App.ActiveDocument
 
     def _backup(self, doc):
-        """Cópia do arquivo antes da primeira mudança do turno -> caminho ("" se não fez). Uma cópia que
-        falha (pasta só de leitura...) nunca derruba o passo: vira um aviso no resultado."""
+        """Back up the current file before the first change. Report a failed backup in the
+        result without aborting the step.
+        """
         t = self.turn
         if not t or not t["backup"] or t["backed_up"]:
             return ""
@@ -376,13 +373,14 @@ class FreeCADTools:
         try:
             shutil.copy2(path, dst)
         except OSError as e:
-            t["backup_note"] = f"(backup não foi possível: {e.strerror or e})"
+            t["backup_note"] = tr('(Could not create a backup: {0})', e.strerror or e)
             return ""
         return dst
 
     def _drop_backup(self, dst, path, mtime):
-        """O passo não mudou nada: apaga o backup que acabou de fazer (o próximo passo que mudar algo
-        faz outro). Se o arquivo foi salvo no meio do passo, o backup fica."""
+        """Discard a new backup if the step made no changes, unless the file was saved during
+        the step.
+        """
         if not dst or _mtime(path) != mtime:
             return
         try:
@@ -400,10 +398,11 @@ class FreeCADTools:
         t.setdefault("docs", set()).update(names)
         return t.pop("backup_note", "")
 
-    # --- transação do passo --------------------------------------------------------
+    # Step transactions
     def _open_step(self, doc, name):
-        """Transação da aplicação: abrange todo documento que o passo mexer (não só `doc`). Documento
-        com undo desligado ganha undo só durante o passo; sem isso um erro não seria desfeito."""
+        """Open an application transaction for any document touched by this step. Temporarily
+        enable undo where needed for rollback.
+        """
         docs = App.listDocuments()
         step = {"doc": doc, "tid": 0, "undo_off": [], "docs": set(docs),
                 "undo": {n: _undo_state(d) for n, d in docs.items()},
@@ -421,13 +420,13 @@ class FreeCADTools:
             step["tid"] = 0
         if not step["tid"]:
             try:
-                doc.openTransaction(name[:70])       # sem transação da aplicação: só o documento do turno
+                doc.openTransaction(name[:70])       # Without an application transaction, track only the turn's document.
             except Exception:
                 pass
         return step
 
     def _close_step(self, step, abort):
-        """Fecha (desfaz ou confirma) a transação do passo -> nomes dos documentos que ele mudou."""
+        """Commit or roll back the transaction and return the names of affected documents."""
         docs = App.listDocuments()
         pending = {n for n, d in docs.items() if getattr(d, "HasPendingTransaction", False)}
         try:
@@ -444,8 +443,8 @@ class FreeCADTools:
             if n not in step["docs"] or _object_names(d) != step["objs"].get(n):
                 changed.add(n)
             elif n in pending or _undo_state(d) != step["undo"].get(n):
-                # o FreeCAD abre uma transação vazia "-> nome" no documento ATIVO quando outro documento
-                # muda (para o Desfazer dele funcionar): isso não é mudança do documento ativo
+                # FreeCAD creates an empty undo reference in the active document when a different document changes.
+                # That reference does not count as a change to the active document.
                 top = (d.UndoNames or [""])[0]
                 if not str(top).startswith("-> "):
                     changed.add(n)
@@ -455,7 +454,7 @@ class FreeCADTools:
             except Exception:
                 pass
         if abort:
-            for n in set(App.listDocuments()) - step["docs"]:     # documentos que o passo criou
+            for n in set(App.listDocuments()) - step["docs"]:     # Documents created during the step
                 try:
                     App.closeDocument(n)
                 except Exception:
@@ -464,7 +463,7 @@ class FreeCADTools:
         return changed
 
     def dispatch(self, name, args):
-        """-> (ok, texto_para_o_modelo, imagens_png)."""
+        """Return (ok, text_for_model, png_images)."""
         if name == "run_python":
             return self.run_python(args["code"], args.get("resumo", ""))
         if name == "get_document":
@@ -473,25 +472,25 @@ class FreeCADTools:
             return self.set_parameter(args["nome"], args["valor"], args.get("descricao", ""))
         if name == "view_screenshot":
             png, err = self.screenshot(args.get("vista", "isometrica"))
-            return (True, "Imagem da vista anexada.", [png]) if png else (False, err, [])
-        return False, f"ferramenta desconhecida: {name}", []
+            return (True, tr('Attached an image of the 3D view.'), [png]) if png else (False, err, [])
+        return False, tr('Unknown tool: {0}', name), []
 
     # --- run_python --------------------------------------------------------------
     def run_python(self, code, resumo=""):
-        doc = self._turn_doc()                    # fixo no turno: o usuário pode trocar de aba no meio
+        doc = self._turn_doc()                    # Pin the document even if the user switches tabs mid-turn.
         mtime = _mtime(doc.FileName)
         backup = self._backup(doc)
         ns_before = dict(self.ns)
-        self.ns.update(self._fixed_ns())          # o passo anterior pode ter sobrescrito math, Part, param...
+        self.ns.update(self._fixed_ns())          # Restore helpers the last step may have overwritten.
         self.ns["doc"] = doc
         self.ns["sel"] = self.selection()
         before = {o.Name for o in doc.Objects}
         broken_before = {o.Name for o in doc.Objects if object_error(o)}
         docs_before = set(App.listDocuments())
         fname = f"{AGENT_PREFIX}{next(_runs)}>"
-        linecache.cache[fname] = (len(code), None, code.splitlines(True), fname)   # linhas no traceback
+        linecache.cache[fname] = (len(code), None, code.splitlines(True), fname)   # Register source lines for tracebacks.
         out = io.StringIO()
-        step = self._open_step(doc, "Chat CAD: " + (resumo or "passo do agente"))
+        step = self._open_step(doc, "Chat CAD: " + (resumo or tr('agent step')))
         t0 = time.monotonic()
         error = ""
         try:
@@ -499,74 +498,76 @@ class FreeCADTools:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                     deadline(self.timeout, self.max_lines) as dl:
                 exec(compiled, self.ns)
-            if dl["fired"]:                       # o código engoliu o TimeoutError com um except puro
-                error = "TimeoutError: o código rodou demais (laço infinito?) e um except engoliu o limite"
+            if dl["fired"]:                       # A bare except suppressed the timeout.
+                error = tr('TimeoutError: The code ran too long (possible infinite loop) and an except clause suppressed the time limit.')
         except SyntaxError as e:
-            error = f"SyntaxError na linha {e.lineno}: {e.msg}: {(e.text or '').strip()[:140]}"
-        except (Exception, SystemExit, AgentTimeout) as e:   # nunca deixa a exceção chegar no FreeCAD
+            error = tr('SyntaxError on line {0}: {1}: {2}', e.lineno, e.msg, (e.text or '').strip()[:140])
+        except (Exception, SystemExit, AgentTimeout) as e:   # Report errors without raising into FreeCAD.
             error = short_traceback(e, fname)
             error += error_hint(error)
         printed = L.truncate(out.getvalue().strip(), 900)
         if not error:
-            # o código rodou, mas o passo só vale se o recálculo não quebrou nada novo; senão desfaz
-            # (sem isso o modelo repete o código e empilha Cilindro001, Cilindro002... com erro)
+            # Roll back if recomputing introduces a new error.
+            # This prevents retries from accumulating broken geometry.
             try:
-                with deadline(self.timeout, self.max_lines):   # execute() de FeaturePython do agente
+                with deadline(self.timeout, self.max_lines):   # The agent's FeaturePython.execute may fail here.
                     doc.recompute()
                 broken = [o for o in doc.Objects if o.Name not in broken_before and object_error(o)]
             except (Exception, AgentTimeout) as e:
-                broken, error = [], f"o recálculo falhou: {_err_text(e)}"
+                broken, error = [], tr('Recompute failed: {0}', _err_text(e))
             if broken:
-                error = "o código rodou, mas o recálculo falhou: " + "; ".join(
+                error = tr('The code ran, but recompute failed: ') + "; ".join(
                     f"{o.Name} ({o.TypeId}): {object_error(o)}{error_hint(object_error(o))}" for o in broken[:3])
         if error:
             self._abort_step(step, doc, before, ns_before, backup, mtime)
-            text = f"ERRO: {error}\n"
+            text = tr('ERROR: {0}\n', error)
             if printed:
-                text += f"Saída antes do erro:\n{printed}\n"
-            text += "Nada foi alterado (o passo foi desfeito). Corrija o código e chame run_python de novo."
+                text += tr('Output before the error:\n{0}\n', printed)
+            text += tr('The step was undone. Correct the code and call run_python again.')
             return False, text, []
         try:
             new = [o for o in doc.Objects if o.Name not in before]
             hidden = self._auto_hide(doc, new)
         except Exception as e:
             self._abort_step(step, doc, before, ns_before, backup, mtime)
-            return False, f"ERRO ao recalcular: {_err_text(e)}. Nada foi alterado.", []
+            return False, tr('Recompute error: {0}. The document was left unchanged.', _err_text(e)), []
         changed = self._close_step(step, abort=False)
         removed = before - {o.Name for o in doc.Objects}
         if new or removed:
             changed.add(doc.Name)
         backup_note = self._mark_changed(changed)
-        if not changed:                           # só leitura (print do volume...): sem backup nem autosave
+        if not changed:                           # Read-only steps do not need a backup or autosave.
             self._drop_backup(backup, doc.FileName, mtime)
             backup = ""
         lines = [f"OK ({time.monotonic() - t0:.1f} s)."]
         if printed:
-            lines.append("Saída:\n" + printed)
+            lines.append(tr('Output:\n') + printed)
         if new or removed:
             parts = [f"+{o.Name} ({o.TypeId})" for o in new[:12]] + [f"-{n}" for n in sorted(removed)[:6]]
-            lines.append("Mudanças: " + ", ".join(parts))
+            lines.append(tr('Changes: ') + ", ".join(parts))
         if hidden:
             lines.append("Ocultei (auxiliares): " + ", ".join(hidden))
         created_docs = set(App.listDocuments()) - docs_before
         if created_docs:
-            lines.append(f"Atenção: você criou o documento {', '.join(created_docs)}. Use doc em vez de App.newDocument().")
+            lines.append(tr('You created a new document ({0}). Use doc instead of App.newDocument().', ', '.join(created_docs)))
         lines.append(self.verification(doc))
         lines += self.cut_hints(doc, {o.Name for o in new})
         params = self.params_text(doc)
         if params:
             lines.append(params)
         if backup:
-            lines.append(f"(backup salvo: {os.path.basename(backup)})")
+            lines.append(tr('(Backup saved: {0})', os.path.basename(backup)))
         if backup_note:
             lines.append(backup_note)
         return True, "\n".join(lines), []
 
     def _abort_step(self, step, doc, before, ns_before, backup, mtime):
-        """Desfaz o passo inteiro: transação (todos os documentos), documentos criados e namespace."""
+        """Undo the entire step, including transactions, newly created documents, and the code
+        namespace.
+        """
         self._close_step(step, abort=True)
         try:
-            self._remove_new(doc, before)         # garantia, se nem a transação abriu (normalmente não sobra nada)
+            self._remove_new(doc, before)         # Also clean up when opening a transaction failed.
             doc.recompute()
         except Exception:
             pass
@@ -574,7 +575,7 @@ class FreeCADTools:
         self._drop_backup(backup, doc.FileName, mtime)
 
     def _remove_new(self, doc, before):
-        """Sem undo no documento: apaga o que o passo criou (dependentes primeiro)."""
+        """Remove objects created by a step in dependency order when undo is unavailable."""
         for o in reversed([o for o in doc.Objects if o.Name not in before]):
             try:
                 doc.removeObject(o.Name)
@@ -582,7 +583,9 @@ class FreeCADTools:
                 pass
 
     def _auto_hide(self, doc, new):
-        """Esconde o que foi consumido por objetos novos (Base/Tool/Shapes...), como a interface faz."""
+        """Hide objects consumed as Base, Tool, or Shapes by the new features, matching
+        FreeCAD's behavior.
+        """
         hidden = []
         for parent in new:
             if parent.TypeId.startswith(("Spreadsheet::", "App::", "Sketcher::")):
@@ -605,7 +608,7 @@ class FreeCADTools:
                     hidden.append(child.Name)
         return sorted(set(hidden))
 
-    # --- verificação e leitura ---------------------------------------------------
+    # Verification and inspection
     def final_parts(self, doc):
         out = []
         for o in doc.Objects:
@@ -623,39 +626,37 @@ class FreeCADTools:
         errors = [f"{o.Name}: {object_error(o)}" for o in doc.Objects if object_error(o)]
         lines = []
         if errors:
-            lines.append("OBJETOS COM ERRO: " + "; ".join(errors[:5]))
+            lines.append(tr('OBJECTS WITH ERRORS: ') + "; ".join(errors[:5]))
         finals = self.final_parts(doc)
         if not finals:
-            lines.append("Verificação: nenhuma peça visível.")
+            lines.append(tr('Verification: no visible part.'))
         for o in finals[:4]:
             s = o.Shape
             bb = s.BoundBox
             if not s.isValid():
-                state = "FORMA INVÁLIDA"
+                state = tr('INVALID SHAPE')
             elif len(s.Solids) == 1:
-                state = "sólido único válido"
+                state = tr('one valid solid')
             elif not s.Solids:
-                state = "SEM SÓLIDO (só faces/arestas)"
+                state = tr('NO SOLID (faces or edges only)')
             else:
-                state = f"{len(s.Solids)} SÓLIDOS SEPARADOS (deveria ser 1)"
-            lines.append(f"Verificação: {o.Name} \"{o.Label}\": {state}, {bb.XLength:.1f} x {bb.YLength:.1f} x "
-                         f"{bb.ZLength:.1f} mm, volume {s.Volume:.0f} mm3")
+                state = tr('{0} SEPARATE SOLIDS (expected 1)', len(s.Solids))
+            lines.append(tr('Verification: {0} "{1}": {2}, {3} × {4} × {5} mm, volume {6} mm³', o.Name, o.Label, state, format(bb.XLength, '.1f'), format(bb.YLength, '.1f'), format(bb.ZLength, '.1f'), format(s.Volume, '.0f')))
         if len(finals) > 1:
-            lines.append(f"Atenção: {len(finals)} peças visíveis ({', '.join(o.Name for o in finals[:6])}); "
-                         "se era para ser uma peça só, junte com Part::Fuse ou corte com Part::Cut.")
+            lines.append(tr('Warning: {0} parts are visible ({1}). If the model should be one part, join them with Part::Fuse or cut with Part::Cut.', len(finals), ', '.join((o.Name for o in finals[:6]))))
         return "\n".join(lines)
 
     def cut_hints(self, doc, names):
-        """Corte (criado neste passo) cuja ferramenta sai para fora da peça no plano XY: quase sempre
-        furo fora de posição. Compara a caixa XY da ferramenta com a da parte que ela realmente
-        corta (common); ferramenta mais alta em Z (corte "limpo") não conta."""
+        """Flag partial XY cuts by comparing the tool with its intersection with the base.
+        Extra height in Z does not count as an out-of-bounds cut.
+        """
         out = []
         for o in doc.Objects:
             if o.Name not in names or o.TypeId != "Part::Cut" or object_error(o):
                 continue
             base, tool = getattr(o, "Base", None), getattr(o, "Tool", None)
             try:
-                if len(tool.Shape.Faces) > 200:          # padrões grandes: pula (custo)
+                if len(tool.Shape.Faces) > 200:          # Skip costly checks on large patterns.
                     continue
                 t = tool.Shape.BoundBox
                 c = base.Shape.common(tool.Shape).BoundBox
@@ -665,73 +666,70 @@ class FreeCADTools:
             inside = (c.XMin <= t.XMin + eps and c.XMax >= t.XMax - eps and
                       c.YMin <= t.YMin + eps and c.YMax >= t.YMax - eps)
             if not inside:
-                out.append(f"Atenção: {tool.Name} sai para fora de {base.Name} em X/Y (corta só em parte). "
-                           "Se era um furo interno, confira x e y (Part::Cylinder: x, y = centro da base; "
-                           "Part::Box: x, y = canto).")
+                out.append(tr('Warning: {0} extends beyond {1} in X or Y, so it only makes a partial cut. For an internal hole, check x and y (Part::Cylinder uses the base center; Part::Box uses the corner).', tool.Name, base.Name))
         return out[:3]
 
     def final_warnings(self):
-        """Problemas que o modelo não pode ignorar antes de dizer "pronto" (portão da resposta final)."""
+        """Return geometry problems the model must address before its final response."""
         doc = self._current_doc()
         if doc is None or not (self.turn and self.turn.get("changed")):
             return ""
         problems = [f"{o.Name}: {object_error(o)}" for o in doc.Objects if object_error(o)]
         finals = self.final_parts(doc)
         if not finals:
-            problems.append("nenhuma peça visível")
+            problems.append(tr('no visible part'))
         elif len(finals) > 1:
-            problems.append(f"{len(finals)} peças visíveis separadas ({', '.join(o.Name for o in finals[:5])}); "
-                            "se o pedido era uma peça só, corte com Part::Cut ou junte com Part::Fuse")
+            problems.append(tr('{0} separate visible parts ({1}); if the request called for a single part, cut with Part::Cut or join with Part::Fuse', len(finals), ', '.join((o.Name for o in finals[:5]))))
         for o in finals[:4]:
             if not o.Shape.isValid() or len(o.Shape.Solids) != 1:
-                problems.append(f"{o.Name} não é um sólido único válido")
+                problems.append(tr('{0} is not a single valid solid', o.Name))
         return "; ".join(problems)
 
     def document_text(self, objeto=""):
         doc = self._current_doc()
         if doc is None:
-            return "Nenhum documento aberto. run_python cria um documento novo automaticamente."
+            return tr('No document is open. run_python creates one automatically.')
         if objeto:
             return self.object_detail(doc, objeto)
-        lines = [f"Documento: {doc.Name}" + (f" ({doc.FileName})" if doc.FileName else " (não salvo)")]
+        lines = [f"Documento: {doc.Name}" + (f" ({doc.FileName})" if doc.FileName else tr(' (unsaved)'))]
         params = self.params_text(doc)
-        lines.append(params or "Sem planilha Parametros.")
+        lines.append(params or tr('No Parametros spreadsheet.'))
         objs = [o for o in doc.Objects if not o.TypeId.startswith(("App::Origin", "App::Line", "App::Plane"))]
         lines.append(f"Objetos ({len(objs)}):")
         for o in objs[:30]:
             lines.append("- " + self.object_line(o))
         if len(objs) > 30:
-            lines.append(f"... e mais {len(objs) - 30} objetos")
+            lines.append(tr('…and {0} more objects', len(objs) - 30))
         sel = self.selection_text()
         if sel:
             lines.append(sel)
         return L.truncate("\n".join(lines), 2500)
 
     def context_text(self):
-        """Contexto curto que vai em cada pedido (economiza um passo de get_document; ~100 tokens)."""
+        """Build brief per-request context to save a get_document call."""
         doc = self._current_doc()
         if doc is None:
-            return "Nenhum documento aberto (run_python cria um)."
-        lines = [f"Documento ativo: {doc.Name}" + (" (salvo)" if doc.FileName else " (não salvo)")]
+            return tr('No document is open (run_python creates one).')
+        lines = [tr('Active document: {0}', doc.Name) + (tr(" (saved)") if doc.FileName else tr(' (unsaved)'))]
         params = self.params_text(doc)
         if params:
             lines.append(params)
         finals = self.final_parts(doc)
         if finals:
-            lines.append("Peças visíveis: " + "; ".join(
+            lines.append(tr('Visible parts: ') + "; ".join(
                 f'{o.Name} "{o.Label}" {o.Shape.BoundBox.XLength:.1f} x {o.Shape.BoundBox.YLength:.1f} x '
                 f'{o.Shape.BoundBox.ZLength:.1f} mm' for o in finals[:4]))
         if doc.Objects:
-            lines.append(f"{len(doc.Objects)} objetos no total (detalhes: get_document).")
+            lines.append(tr('Total objects: {0} (details: get_document).', len(doc.Objects)))
         else:
-            lines.append("Documento vazio.")
+            lines.append(tr('The document is empty.'))
         sel = self.selection_text()
         if sel:
             lines.append(sel)
         return "\n".join(lines)
 
     def object_line(self, o):
-        bits = [f'{o.Name} "{o.Label}" {o.TypeId}', "visível" if getattr(o, "Visibility", False) else "oculto"]
+        bits = [f'{o.Name} "{o.Label}" {o.TypeId}', tr('visible') if getattr(o, "Visibility", False) else tr('hidden')]
         exprs = dict(getattr(o, "ExpressionEngine", []) or [])
         dims = []
         for p in DIM_PROPS:
@@ -749,16 +747,16 @@ class FreeCADTools:
         shape = getattr(o, "Shape", None)
         if shape is not None and not o.TypeId.startswith("Spreadsheet") and not shape.isNull():
             bb = shape.BoundBox
-            bits.append(f"caixa {bb.XLength:.1f} x {bb.YLength:.1f} x {bb.ZLength:.1f} mm")
+            bits.append(tr('bounding box {0} × {1} × {2} mm', format(bb.XLength, '.1f'), format(bb.YLength, '.1f'), format(bb.ZLength, '.1f')))
         err = object_error(o)
         if err:
-            bits.append("ERRO: " + err)
+            bits.append(tr('ERROR: ') + err)
         return " · ".join(bits)
 
     def object_detail(self, doc, name):
         o = doc.getObject(name) or next(iter(doc.getObjectsByLabel(name)), None)
         if o is None:
-            return f"Objeto '{name}' não existe. Objetos: " + ", ".join(x.Name for x in doc.Objects[:40])
+            return tr("Object '{0}' does not exist. Objects: ", name) + ", ".join(x.Name for x in doc.Objects[:40])
         lines = [self.object_line(o)]
         shape = getattr(o, "Shape", None)
         if shape is None or shape.isNull():
@@ -773,19 +771,18 @@ class FreeCADTools:
                 normal = f", normal ({n.x:.2f}, {n.y:.2f}, {n.z:.2f})"
             except Exception:
                 normal = ""
-            lines.append(f"  Face{i}: {kind}, área {f.Area:.1f}, centro ({c.x:.1f}, {c.y:.1f}, {c.z:.1f}){normal}")
-        lines.append("Arestas (use os números em Part::Fillet):")
+            lines.append(tr('  Face{0}: {1}, area {2}, center ({3}, {4}, {5}){6}', i, kind, format(f.Area, '.1f'), format(c.x, '.1f'), format(c.y, '.1f'), format(c.z, '.1f'), normal))
+        lines.append(tr('Edges (use these numbers in Part::Fillet):'))
         for i, e in enumerate(shape.Edges[:60], 1):
             a, b = e.Vertexes[0].Point, e.Vertexes[-1].Point
             kind = type(e.Curve).__name__
             extra = f", raio {e.Curve.Radius:.1f}" if hasattr(e.Curve, "Radius") else ""
-            lines.append(f"  {i}: {kind}{extra}, {e.Length:.1f} mm, de ({a.x:.1f}, {a.y:.1f}, {a.z:.1f}) "
-                         f"a ({b.x:.1f}, {b.y:.1f}, {b.z:.1f})")
+            lines.append(tr('  {0}: {1}{2}, {3} mm, from ({4}, {5}, {6}) to ({7}, {8}, {9})', i, kind, extra, format(e.Length, '.1f'), format(a.x, '.1f'), format(a.y, '.1f'), format(a.z, '.1f'), format(b.x, '.1f'), format(b.y, '.1f'), format(b.z, '.1f')))
         return L.truncate("\n".join(lines), 3500)
 
     def selection(self):
         if Gui is None or (self.turn and not self.turn.get("selection", True)):
-            return []                             # chip "Ignorando": nem contexto, nem get_document, nem `sel`
+            return []                             # Exclude the selection from context, get_document, and sel when the user ignores it.
         try:
             out = []
             for s in Gui.Selection.getSelectionEx("", 0):
@@ -801,28 +798,27 @@ class FreeCADTools:
         items = self.selection()
         if not items:
             return ""
-        lines = ["Seleção do usuário:"]
+        lines = [tr('User selection:')]
         for it in items[:6]:
             o, sub, pt = it["objeto"], it["elemento"], it["ponto"]
-            line = f"- {o.Name} \"{o.Label}\" {sub or '(objeto inteiro)'}"
+            line = f"- {o.Name} \"{o.Label}\" {sub or tr('(whole object)')}"
             try:
                 el = o.getSubObject(sub) if sub else None
                 if el is not None and el.ShapeType == "Face":
                     c = pt or el.CenterOfMass
                     u, v = el.Surface.parameter(c)
                     n = el.normalAt(u, v)
-                    line += (f": face {type(el.Surface).__name__}, área {el.Area:.1f}, normal "
-                             f"({n.x:.2f}, {n.y:.2f}, {n.z:.2f})")
+                    line += (tr(': {0} face, area {1}, normal ({2}, {3}, {4})', type(el.Surface).__name__, format(el.Area, '.1f'), format(n.x, '.2f'), format(n.y, '.2f'), format(n.z, '.2f')))
                 elif el is not None and el.ShapeType == "Edge":
-                    line += f": aresta {type(el.Curve).__name__}, {el.Length:.1f} mm"
+                    line += tr(': {0} edge, {1} mm', type(el.Curve).__name__, format(el.Length, '.1f'))
             except Exception:
                 pass
             if pt is not None:
-                line += f"; clicado em ({pt.x:.1f}, {pt.y:.1f}, {pt.z:.1f})"
+                line += tr('; clicked at ({0}, {1}, {2})', format(pt.x, '.1f'), format(pt.y, '.1f'), format(pt.z, '.1f'))
             lines.append(line)
         return "\n".join(lines)
 
-    # --- parâmetros ----------------------------------------------------------------
+    # Parameters
     def sheet(self, doc, create=False):
         for o in doc.Objects:
             if o.TypeId == "Spreadsheet::Sheet" and SHEET in (o.Name, o.Label):
@@ -831,15 +827,16 @@ class FreeCADTools:
             return None
         sh = doc.addObject("Spreadsheet::Sheet", SHEET)
         sh.Label = SHEET
-        for cell, text in (("A1", "Parametro"), ("B1", "Valor"), ("C1", "Descricao")):
+        for cell, text in (("A1", tr('Parameter')), ("B1", tr('Value')), ("C1", tr('Description'))):
             sh.set(cell, text)
         sh.setStyle("A1:C1", "bold")
         return sh
 
     def params(self, doc):
-        """[(alias, valor_mostrado, descricao)] lendo só células preenchidas (nunca sheet.get). O layout
-        do Chat CAD é nome em A, valor em B e descrição em C, mas a planilha pode ser do usuário:
-        vale alias em qualquer coluna (a descrição só é lida quando o alias está em B)."""
+        """Read populated cells as (alias, display_value, description), without sheet.get().
+        The default sheet uses columns A, B, and C. User sheets may have aliases in any
+        column; descriptions are read only when the alias is in B.
+        """
         sh = self.sheet(doc)
         if sh is None:
             return []
@@ -864,14 +861,15 @@ class FreeCADTools:
 
     def params_text(self, doc):
         ps = self.params(doc)
-        return ("Parâmetros: " + "; ".join(f"{a}={v}" for a, v, _ in ps[:40])) if ps else ""
+        return (tr('Parameters: ') + "; ".join(f"{a}={v}" for a, v, _ in ps[:40])) if ps else ""
 
     def param(self, nome, valor, descricao="", unidade=None):
-        """Usado dentro do run_python. Cria/atualiza o parâmetro e devolve "Parametros.<alias>".
-        Também cria a variável Python <alias> com o número (modelos pequenos usam assim)."""
+        """Create or update a parameter and return "Parametros.<alias>". Add a numeric variable
+        with the alias to the agent namespace.
+        """
         doc = self.ns.get("doc") or self._ensure_doc()
         sh = self.sheet(doc, create=True)
-        alias = find_alias(sh, nome)              # também acha "h_p" (param("h") na 2ª vez) e alias do usuário
+        alias = find_alias(sh, nome)              # Find previously resolved aliases, including h_p and user-defined aliases.
         cell = sh.getCellFromAlias(alias) if alias else None
         if not cell:
             alias = make_alias(nome)
@@ -885,20 +883,20 @@ class FreeCADTools:
             sh.set(cell, cell_text(valor, alias, unidade))
             try:
                 sh.setAlias(cell, alias)
-            except Exception:                     # o FreeCAD recusa nomes de unidade (h, l, t, m, min...)
+            except Exception:                     # FreeCAD reserves unit names such as h, l, t, m, and min.
                 alias = alias + "_p"
                 sh.setAlias(cell, alias)
         else:
-            if unidade is None:                   # mantém a unidade que a célula já tinha (deg, sem unidade...)
+            if unidade is None:                   # Preserve the cell's existing unit, including unitless values.
                 unidade = _cell_unit(sh, alias)
             sh.set(cell, cell_text(valor, alias, unidade))
             col, row = _cell_col_row(cell)
-            if descricao and col == "B":          # layout do Chat CAD; em planilha do usuário não mexe
+            if descricao and col == "B":          # Apply the default layout only to Chat CAD sheets.
                 sh.set(f"C{row}", str(descricao))
         sh.recompute()
         try:
             number = _num(getattr(sh, alias))
-            for var in {alias, str(nome)}:          # também "diâmetro", se for um identificador válido
+            for var in {alias, str(nome)}:          # Expose the original name too when it is a valid Python identifier.
                 if var.isidentifier() and var not in PROTECTED:
                     self.ns[var] = number
         except Exception:
@@ -906,7 +904,7 @@ class FreeCADTools:
         return f"{sh.Name}.{alias}"
 
     def qualify(self, expr, doc):
-        """"furo_d / 2" -> "Parametros.furo_d / 2"; acusa nomes que não existem."""
+        """Qualify parameter names with Parametros and report any unknown alias."""
         if isinstance(expr, (int, float)):
             return _num_text(expr)
         sh = self.sheet(doc)
@@ -915,25 +913,24 @@ class FreeCADTools:
         def repl(m):
             word = m.group(1)
             if word in EXPR_WORDS and re.search(r"[\d.)]\s*$", m.string[:m.start()]):
-                return word                        # unidade depois de número: "10 m", "30 deg"
-            found = find_alias(sh, word)           # "diâmetro" -> "diametro"; "h" -> "h_p" (o que param() fez)
+                return word                        # Treat words after numbers as units.
+            found = find_alias(sh, word)           # Normalize accents and use the alias created by param().
             if found:
                 return f"{sh.Name}.{found}"
             if word in names or word in EXPR_WORDS or (sh is not None and word == sh.Name):
                 return word
-            existing = ", ".join(sorted(a for a, _, _ in self.params(doc))) or "nenhum ainda"
-            raise NameError(f"'{word}' não é um parâmetro. Parâmetros que existem: {existing}. Use um desses "
-                            f"nomes (sem acento) ou crie antes com param(\"{make_alias(word)}\", valor).")
+            existing = ", ".join(sorted(a for a, _, _ in self.params(doc))) or tr('none yet')
+            raise NameError(tr('\'{0}\' is not a parameter. Available parameters: {1}. Use one of these names without accents, or create it with param("{2}", value).', word, existing, make_alias(word)))
 
         return re.sub(r"(?<![\w.])([^\W\d]\w*)(?![\w(])", repl, str(expr))
 
     def liga(self, obj, prop=None, expr=None, **props):
-        """liga(obj, Length="largura", x="margem") ou liga(obj, "Placement.Base.z", "altura")."""
+        """Bind dimension and placement properties to parameter expressions."""
         doc = self.ns.get("doc") or App.ActiveDocument
         if isinstance(obj, str):
             obj = doc.getObject(obj) or next(iter(doc.getObjectsByLabel(obj)), None)
         if obj is None:
-            raise ValueError("liga(): objeto não encontrado")
+            raise ValueError(tr('liga(): object not found'))
         if prop is not None:
             props[prop] = expr
         for key, value in props.items():
@@ -941,8 +938,7 @@ class FreeCADTools:
             root = path.split(".")[0]
             if root not in obj.PropertiesList:
                 useful = [p for p in obj.PropertiesList if p in DIM_PROPS or p == "Placement"]
-                raise AttributeError(f"{obj.Name} ({obj.TypeId}) não tem '{root}'. Use: {', '.join(useful)}"
-                                     " ou x=, y=, z=, angulo=")
+                raise AttributeError(tr("{0} ({1}) has no '{2}' property. Use {3}, or x=, y=, z=, angulo=.", obj.Name, obj.TypeId, root, ', '.join(useful)))
             obj.setExpression(path, self.qualify(value, doc))
         return obj
 
@@ -951,18 +947,18 @@ class FreeCADTools:
         if isinstance(obj, str):
             obj = doc.getObject(obj) or next(iter(doc.getObjectsByLabel(obj)), None)
         if obj is None or not hasattr(obj, "Shape"):
-            raise ValueError("objeto não encontrado (passe o objeto ou o nome dele)")
+            raise ValueError(tr('Object not found. Pass the object or its name.'))
         return obj
 
     def arestas(self, obj, eixo=None, x=None, y=None, z=None, tol=0.01):
-        """Números (1, 2, ...) das arestas retas de obj, filtradas por direção e posição, para Part::Fillet.
-        arestas(placa, eixo="y", z=95) -> arestas paralelas a Y na altura z=95 (os cantos de cima).
-        x/y/z: a aresta inteira está nessa coordenada (ex.: x=0 é a face esquerda)."""
+        """Return 1-based straight edge indices for Part::Fillet. Filter by direction and
+        position. For x, y or z, the whole edge must lie on the specified coordinate.
+        """
         obj = self._obj(obj)
         axis = {"x": App.Vector(1, 0, 0), "y": App.Vector(0, 1, 0), "z": App.Vector(0, 0, 1)}.get(str(eixo).lower()) \
             if eixo else None
         if eixo and axis is None:
-            raise ValueError("eixo deve ser 'x', 'y' ou 'z'")
+            raise ValueError(tr("The axis must be 'x', 'y', or 'z'."))
         out = []
         for i, e in enumerate(obj.Shape.Edges, 1):
             if type(e.Curve).__name__ not in ("Line", "LineSegment"):
@@ -979,12 +975,11 @@ class FreeCADTools:
             if ok:
                 out.append(i)
         if not out:
-            raise ValueError(f"nenhuma aresta reta de {obj.Name} com eixo={eixo} x={x} y={y} z={z}; "
-                             f"a caixa da peça vai de {obj.Shape.BoundBox}")
+            raise ValueError(tr("No straight edge matches eixo={1}, x={2}, y={3}, z={4} on {0}. The part's bounding box is {5}.", obj.Name, eixo, x, y, z, obj.Shape.BoundBox))
         return out
 
     def arredonda(self, obj, raio, arestas_n, nome="Arredondado"):
-        """Cria um Part::Fillet de raio fixo nas arestas indicadas (números de arestas()). Devolve o objeto."""
+        """Create and return a fixed-radius Part::Fillet on the supplied edge indices."""
         obj = self._obj(obj)
         doc = self.ns.get("doc") or App.ActiveDocument
         if isinstance(arestas_n, int):
@@ -992,13 +987,12 @@ class FreeCADTools:
         n_edges = len(obj.Shape.Edges)
         bad = [n for n in arestas_n if not isinstance(n, int) or not 1 <= n <= n_edges]
         if bad or not arestas_n:
-            raise ValueError(f"números de aresta inválidos {bad or arestas_n}: {obj.Name} tem arestas de 1 a {n_edges}; "
-                             "use arestas(obj, eixo=..., x=/y=/z=...) para achar os números")
-        if isinstance(raio, str):                 # nome de parâmetro: usa o valor atual da planilha
+            raise ValueError(tr('Invalid edge numbers {0}. {1} has edges 1 to {2}. Use arestas(obj, eixo=..., x=/y=/z=...) to find the edge numbers.', bad or arestas_n, obj.Name, n_edges))
+        if isinstance(raio, str):                 # Resolve a named radius from the spreadsheet.
             sh = self.sheet(doc)
             alias = find_alias(sh, raio) if sh is not None else None
             if alias is None:
-                raise ValueError(f"'{raio}' não é um parâmetro; passe um número (ex.: 10) ou crie com param()")
+                raise ValueError(tr("'{0}' is not a parameter. Enter a number (e.g. 10) or create a parameter with param().", raio))
             raio = getattr(sh, alias)
         f = doc.addObject("Part::Fillet", nome)
         f.Base = obj
@@ -1019,8 +1013,8 @@ class FreeCADTools:
             ref = self.param(nome, valor, descricao)
             doc.recompute()
             broken = [o for o in doc.Objects if o.Name not in broken_before and object_error(o)]
-            if broken:                        # ex.: furo maior que a placa -> não aplica
-                raise ValueError("esse valor quebra a peça: " + "; ".join(
+            if broken:                        # Reject a parameter update that breaks the model.
+                raise ValueError(tr('This value would break the part: ') + "; ".join(
                     f"{o.Name}: {object_error(o)}{error_hint(object_error(o))}" for o in broken[:3]))
         except Exception as e:
             self._close_step(step, abort=True)
@@ -1028,40 +1022,40 @@ class FreeCADTools:
                 doc.recompute()
             except Exception:
                 pass
-            self._restore_ns(ns_before)       # param() já tinha gravado a variável com o valor recusado
+            self._restore_ns(ns_before)       # Restore the namespace value changed by param().
             self._drop_backup(backup, doc.FileName, mtime)
-            return False, f"ERRO: {_err_text(e)}. Nada foi alterado.", []
+            return False, tr('ERROR: {0}. The document was left unchanged.', _err_text(e)), []
         changed = self._close_step(step, abort=False)
         backup_note = self._mark_changed(changed)
         if not changed:
             self._drop_backup(backup, doc.FileName, mtime)
-        alias = ref.split(".", 1)[1]          # o alias real ("h_p", alias da planilha do usuário...)
-        head = f"{'Atualizei' if known else 'Criei'} {ref} = {_fmt_q(getattr(self.sheet(doc), alias))}."
+        alias = ref.split(".", 1)[1]          # Use the actual alias, including aliases from user sheets.
+        head = f"{tr('Updated') if known else tr('Created')} {ref} = {_fmt_q(getattr(self.sheet(doc), alias))}."
         if not known:
-            head += " (Era um parâmetro novo: ligue-o a alguma propriedade com liga.)"
+            head += tr(' (This is a new parameter. Use liga to link it to a property.)')
         if backup_note:
             head += " " + backup_note
         return True, head + "\n" + self.verification(doc), []
 
-    # --- imagem ------------------------------------------------------------------
+    # Image capture
     def screenshot(self, vista="isometrica", size=768, keep_camera=True):
-        """PNG da vista 3D (enquadra, fotografa fora da tela e devolve a câmera do usuário)."""
+        """Capture a framed PNG of the 3D view and restore the user's camera."""
         if Gui is None:
-            return None, "sem interface gráfica"
+            return None, tr('No graphical interface is available.')
         try:
             view = Gui.activeView()
         except Exception:
             view = None
         if view is None or not hasattr(view, "saveImage"):
-            return None, "a aba da frente não é uma vista 3D"
+            return None, tr('The active tab is not a 3D view.')
         cam = view.getCamera() if keep_camera else None
         anim = False
         fd, path = tempfile.mkstemp(suffix=".png")
         os.close(fd)
         try:
             if hasattr(view, "isAnimationEnabled") and hasattr(view, "setAnimationEnabled"):
-                # com a animação de navegação ligada, viewIsometric/fitAll só começam a mover a câmera:
-                # a foto sairia na câmera do usuário e a animação mexeria a vista depois do setCamera
+                # Disable navigation animation so view and fit changes take effect before capture.
+                # A delayed animation could otherwise overwrite the restored camera.
                 anim = bool(view.isAnimationEnabled())
                 if anim:
                     view.setAnimationEnabled(False)
@@ -1070,7 +1064,7 @@ class FreeCADTools:
             view.fitAll()
             w, h = view.getSize()
             k = min(1.0, size / max(w, h, 1))
-            if os.environ.get("WAYLAND_DISPLAY"):           # offscreen sai preto no Wayland
+            if os.environ.get("WAYLAND_DISPLAY"):           # Offscreen capture is black on Wayland.
                 Gui.updateGui()
                 view.saveImage(path, int(w * k), int(h * k), "Current", "Framebuffer")
             else:
@@ -1078,7 +1072,7 @@ class FreeCADTools:
             with open(path, "rb") as f:
                 return f.read(), ""
         except Exception as e:
-            return None, f"não consegui fotografar a vista: {_err_text(e)}"
+            return None, tr('Could not capture the 3D view: {0}', _err_text(e))
         finally:
             if cam:
                 try:

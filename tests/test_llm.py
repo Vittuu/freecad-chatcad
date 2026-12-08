@@ -13,12 +13,12 @@ ALLOWED = {"run_python", "get_document", "set_parameter"}
 def fixture(name):
     with open(os.path.join(FIX, name), "rb") as f:
         data = f.read()
-    return data[:data.rfind(b"\n") + 1]          # gravações cortadas: só linhas inteiras
+    return data[:data.rfind(b"\n") + 1]          # Discard partial fixture lines.
 
 
 def run_stream(parser, data, size=7):
     ev = []
-    for i in range(0, len(data), size):           # pedaços pequenos: corta linhas e UTF-8 no meio
+    for i in range(0, len(data), size):           # Split test chunks across lines and UTF-8 sequences.
         ev += parser.feed(data[i:i + size])
     return ev + parser.flush()
 
@@ -37,7 +37,7 @@ class Streams(unittest.TestCase):
     def test_ollama_thinking_split(self):
         ev = run_stream(L.NdjsonStream(), fixture("ollama_qwen3_4b_thinking_partial.ndjson"), size=13)
         kinds = {e[0] for e in ev}
-        self.assertEqual(kinds, {"think"})            # com think=true nada vaza no conteúdo
+        self.assertEqual(kinds, {"think"})            # Thinking stays separate from response text.
 
     def test_ollama_error_line(self):
         ev = run_stream(L.NdjsonStream(), b'{"error":"model \'x\' not found"}\n')
@@ -96,7 +96,7 @@ class Think(unittest.TestCase):
         self.assertIs(L.think_param(q38, "auto", True), True)
         self.assertIsNone(L.think_param(q25, "on", False))
         self.assertEqual(L.think_param({"thinking": ["low", "medium", "high"]}, "off", False), "low")
-        # qwen3.8:27b no Ollama 0.40: [False, "low", "medium", "xhigh"] -> desligado de verdade quando "off"
+        # qwen3.8 supports fully disabling reasoning.
         q388 = {"thinking": [False, "low", "medium", "xhigh"]}
         self.assertIs(L.think_param(q388, "off", False), False)
         self.assertEqual(L.think_param(q388, "auto", True), "medium")
@@ -133,7 +133,7 @@ class Args(unittest.TestCase):
 
     def test_unknown_missing_and_plan_mode(self):
         self.assertIsNone(L.normalize_call("apagar_tudo", {}, ALLOWED)[0])
-        self.assertIn("faltou", L.normalize_call("run_python", {}, ALLOWED)[2])
+        self.assertEqual(L.normalize_call("run_python", {}, ALLOWED)[2], L.tr('Missing field {0}', "code"))
         self.assertIsNone(L.normalize_call("run_python", {"code": "x"}, {"get_document"})[0])
 
     def test_raw_python_string_as_args(self):
@@ -154,7 +154,7 @@ class Args(unittest.TestCase):
             "Use:\n```python\ncaixa = doc.addObject('Part::Box')\n```"))
 
     def test_xml_style_text_calls(self):
-        # formato que o qwen3.5 às vezes vaza no conteúdo (issues #14493/#14745 do Ollama)
+        # Qwen3.5 can leak textual tool calls (Ollama issues 14493 and 14745).
         text = ("Vou criar a placa.\n<tool_call>\n<function=run_python>\n<parameter=code>\n"
                 "placa = doc.addObject(\"Part::Box\", \"Placa\")\nplaca.Length = 60\n</parameter>\n"
                 "<parameter=resumo>\nCria a placa\n</parameter>\n</function>\n</tool_call>")
@@ -166,12 +166,12 @@ class Args(unittest.TestCase):
         self.assertEqual(cleaned, "Vou criar a placa.")
         tool, args, err = L.normalize_call(calls[0]["name"], calls[0]["arguments"], ALLOWED)
         self.assertEqual((tool, err), ("run_python", ""))
-        # o filtro esconde o bloco mesmo com as marcações partidas entre os pedaços do stream
+        # Hide markup even when it spans several chunks.
         h = L.HideTags()
         chunks = ["Vou criar a placa.\n<tool", "_call>\n<funct", "ion=run_python>\n<parameter=code>\nx=1",
                   "\n</parameter>\n</func", "tion>\n</tool_", "call> Pronto."]
         self.assertEqual("".join(h.feed(c) for c in chunks), "Vou criar a placa.\n Pronto.")
-        # formato do Llama 3.x: corpo em JSON (C22)
+        # Llama 3.x inline tool call with a JSON body
         llama = 'Vou criar.<function=run_python>{"code": "caixa = doc.addObject(\'Part::Box\')"}</function>'
         calls, cleaned = L.extract_text_calls(llama, ALLOWED)
         self.assertEqual(calls[0]["arguments"], {"code": "caixa = doc.addObject('Part::Box')"})
@@ -180,7 +180,7 @@ class Args(unittest.TestCase):
         wrapped = '<function=run_python>{"name": "run_python", "arguments": {"code": "x = 1"}}</function>'
         self.assertEqual(L.extract_text_calls(wrapped, ALLOWED)[0][0]["arguments"], {"code": "x = 1"})
         self.assertEqual(L.extract_text_calls("<function=get_document></function>", ALLOWED)[0][0]["arguments"], {})
-        # nome de ferramenta desconhecido não vira chamada
+        # Ignore an unknown tool name.
         self.assertEqual(L.extract_text_calls("<function=apagar_tudo><parameter=x>1</parameter></function>",
                                               ALLOWED)[0], [])
 
@@ -199,12 +199,12 @@ class Fences(unittest.TestCase):
         self.assertEqual(code, "peca.Base = doc.getObject('Cilindro')")
         self.assertNotIn("```", cleaned)
         self.assertEqual(L.code_from_text("só texto, sem código")[0], "")
-        self.assertEqual(L.code_from_text("```python\nprint('oi')\n```")[0], "")   # não é FreeCAD
+        self.assertEqual(L.code_from_text("```python\nprint('oi')\n```")[0], "")   # Ignore Python examples unrelated to FreeCAD.
 
 
 class Gate(unittest.TestCase):
     def test_new_warnings_only(self):
-        # C1: o portão só cobra o que este turno criou
+        # Only flag newly introduced warnings.
         multi = ("2 peças visíveis separadas (Caixa, Tampa); se o pedido era uma peça só, corte com "
                  "Part::Cut ou junte com Part::Fuse")
         base = L.warning_items("Velho: forma inválida; " + multi)
@@ -226,7 +226,7 @@ class Gate(unittest.TestCase):
 
 class SeeCode(unittest.TestCase):
     def test_asks_to_see_code(self):
-        # D5: pedido para VER código não executa o bloco da resposta
+        # Show requested code without executing it.
         self.assertTrue(L.asks_to_see_code("mostre o código Python para apagar todos os objetos"))
         self.assertTrue(L.asks_to_see_code("me dá um script que faz uma caixa"))
         self.assertTrue(L.asks_to_see_code("ctx" + L.CONTEXT_MARK + "como seria o código dessa peça?"))
@@ -252,15 +252,15 @@ class History(unittest.TestCase):
         out = L.compact(msgs, budget=2000)
         self.assertLessEqual(L.estimate_tokens(out), 2000)
         self.assertEqual(out[0]["role"], "system")
-        self.assertEqual(out[-4:], msgs[-4:])                      # turno atual intacto
+        self.assertEqual(out[-4:], msgs[-4:])                      # Preserve the current turn.
         called = {c["id"] for m in out for c in m.get("tool_calls") or []}
         answered = {m["tool_call_id"] for m in out if m["role"] == "tool"}
-        self.assertEqual(called, answered)                          # nenhuma chamada órfã
+        self.assertEqual(called, answered)                          # Keep each tool call with its result.
         old_users = [m for m in out[:-4] if m["role"] == "user"]
         self.assertTrue(all("images" not in m and L.CONTEXT_MARK not in m["content"] for m in old_users))
 
     def test_thinking_counts_and_is_dropped_first(self):
-        # C4: o raciocínio volta ao servidor; precisa contar na estimativa e sair primeiro
+        # Account for reasoning and trim it first.
         msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "pedido"}]
         for i in range(4):
             msgs.append({"role": "assistant", "content": "", "thinking": "t" * 3000, "tool_calls": [
@@ -270,10 +270,10 @@ class History(unittest.TestCase):
         out = L.compact(msgs, budget=2000)
         self.assertLessEqual(L.estimate_tokens(out), 2000)
         thinks = [m for m in out if m.get("thinking")]
-        self.assertEqual(thinks, [msgs[-2]])                       # só a última resposta mantém
-        self.assertEqual([m["role"] for m in out], [m["role"] for m in msgs])   # nada mais saiu
+        self.assertEqual(thinks, [msgs[-2]])                       # Keep only the latest response's reasoning.
+        self.assertEqual([m["role"] for m in out], [m["role"] for m in msgs])   # Preserve the other fields.
         self.assertTrue(all(m.get("content") == "OK" for m in out if m["role"] == "tool"))
-        self.assertIn("thinking", msgs[2])                          # não mexe na lista original
+        self.assertIn("thinking", msgs[2])                          # Leave the original history list intact.
 
     def test_no_compaction_when_fits(self):
         msgs = self._conv(1)
@@ -305,8 +305,8 @@ class Formats(unittest.TestCase):
         self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
 
     def test_openai_no_think_survives_tool_steps(self):
-        # C5: do passo 2 em diante a última mensagem é um resultado de ferramenta; o /no_think fica
-        # no sistema (fixo) e o kwarg vai sempre
+        # After the first step, the last message may be a tool result.
+        # Keep /no_think in the system prompt and include the keyword argument.
         msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "caixa"},
                 {"role": "assistant", "content": "", "tool_calls": [
                     {"id": "c1", "name": "run_python", "arguments": {"code": "x"}}]},
@@ -315,14 +315,14 @@ class Formats(unittest.TestCase):
         self.assertEqual(b["messages"][0]["content"], "s /no_think")
         self.assertEqual(b["messages"][1]["content"], "caixa")
         self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
-        self.assertEqual(msgs[0]["content"], "s")                      # histórico não muda
+        self.assertEqual(msgs[0]["content"], "s")                      # Do not mutate history when building a request.
         sem_sistema = L.openai_body("qwen3:8b", msgs[1:], [], False, {})
         self.assertTrue(sem_sistema["messages"][0]["content"].endswith("/no_think"))
         ligado = L.openai_body("qwen3:8b", msgs, [], True, {})
         self.assertNotIn("chat_template_kwargs", ligado)
         self.assertEqual(ligado["messages"][0]["content"], "s")
         self.assertNotIn("chat_template_kwargs", L.openai_body("llama3.1:8b", msgs, [], False, {}))
-        # o agente decide pela opção Raciocínio (o catálogo OpenAI não tem "thinking")
+        # Use the reasoning preference when the server provides no capabilities.
         self.assertIs(L.openai_think("off", True), False)
         self.assertIs(L.openai_think("auto", False), False)
         self.assertIs(L.openai_think("auto", True), True)
@@ -339,11 +339,17 @@ class Formats(unittest.TestCase):
         infos = [L.model_info("qwen3:4b", show_q34), L.model_info("gemma3:4b", show_g3),
                  L.model_info("qwen2.5:7b", show_q25), L.model_info("qwen3:8b", show_q38)]
         self.assertEqual([i["name"] for i in L.rank_models(infos)], ["qwen3:8b", "qwen2.5:7b", "qwen3:4b"])
-        self.assertIn("sempre pensa", L.model_label(infos[0]))
+        self.assertIn(L.tr('always reasons, slow'), L.model_label(infos[0]))
         self.assertTrue(infos[1]["vision"] and not infos[1]["tools"])
 
+    def test_english_code_request_and_warning_guards(self):
+        self.assertTrue(L.asks_to_see_code("Show me the Python code"))
+        self.assertFalse(L.asks_to_see_code("Show and run the Python code"))
+        self.assertFalse(L.explains_warning("I fixed it."))
+        self.assertTrue(L.explains_warning("The parts are separate on purpose."))
+
     def test_prefix_is_small(self):
-        # CPU lê ~10 tokens/s: o prefixo fixo (prompt + ferramentas) precisa ficar pequeno
+        # Keep the fixed prompt and tool schemas small for CPU inference.
         size = len(L.SYSTEM_PROMPT_LOCAL) + len(json.dumps(L.tool_schemas(), ensure_ascii=False))
         self.assertLess(size, 4600)
 
@@ -351,14 +357,16 @@ class Formats(unittest.TestCase):
 
 class Promise(unittest.TestCase):
     def test_announces_action(self):
-        # caso real do qwen3.5:9b: criou a caixa maciça, anunciou a abertura e encerrou a vez
+        # Qwen3.5 regression fixture where a cut was announced but not executed.
         self.assertTrue(L.announces_action(
             "Ok! Caixa criada. Agora vou criar a abertura superior (topo) e a abertura traseira (frente em Y=40)."))
         self.assertTrue(L.announces_action("Vou criar a placa traseira agora:"))
         self.assertFalse(L.announces_action("Pronto! A placa 60 x 40 x 5 foi criada. Ajuste largura na planilha."))
         self.assertFalse(L.announces_action("Criei a peça. Se quiser, posso arredondar os cantos."))
         self.assertFalse(L.announces_action(""))
-        self.assertIn("execute", L.NUDGE_DO_IT)
+        self.assertIn("run_python", L.NUDGE_DO_IT)
+        self.assertTrue(L.announces_action("I will create the opening."))
+        self.assertFalse(L.announces_action("If you want, I can create the opening."))
 
 
 if __name__ == "__main__":

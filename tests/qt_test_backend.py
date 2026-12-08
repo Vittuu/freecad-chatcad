@@ -1,8 +1,5 @@
-"""Testes do chatcad_backend (AuthCheck, ClaudeRunner, montagem de argumentos dos CLIs) com
-executáveis falsos (um script Python que imprime linhas JSON), sem nenhum CLI de verdade.
-Rodar com o Python do FreeCAD (tem PySide6), sem abrir o FreeCAD:
-  set QT_QPA_PLATFORM=offscreen
-  "<FreeCAD>/bin/python.exe" -I tests/qt_test_backend.py
+"""Test CLI argument construction, authentication checks, and turn handling with a fake JSON-
+streaming CLI. Run with FreeCAD's bundled Python and QT_QPA_PLATFORM=offscreen.
 """
 import os
 import shutil
@@ -11,6 +8,7 @@ import tempfile
 import time
 import traceback
 import types
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -18,6 +16,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtCore  # noqa: E402
 
+# Keep the Portuguese text fixtures independent of the actual FreeCAD preference.
+patch("chatcad_i18n.language", return_value="pt-BR").start()
 import chatcad_backend as B  # noqa: E402
 
 APP = QtCore.QCoreApplication(sys.argv)
@@ -25,7 +25,7 @@ RESULTS = []
 TMP = tempfile.mkdtemp(prefix="chatcad_backend_test_")
 MISSING_EXE = os.path.join(TMP, "nao_existe", "cli_inexistente.exe")
 
-# fora do FreeCAD: nada de import FreeCAD
+# Stub FreeCAD-specific behavior when running outside the GUI.
 B.clean_path = lambda path: path
 B.mcp_server_cmd = lambda: ("uvx", ["freecad-mcp"])
 B.attachments_dir = lambda: os.path.join(TMP, "anexos")
@@ -68,7 +68,7 @@ def pump(seconds):
 
 
 class FakeCli(B.Provider):
-    """Provedor de CLI falso: o "executável" é o Python rodando o fake_cli.py."""
+    """Use a Python script as a fake CLI."""
 
     def __init__(self, key, delay=0.0, logged=True, exe=None):
         self.key = self.name = key
@@ -100,7 +100,7 @@ class FakeCli(B.Provider):
 
 
 class NoAuth:
-    """Provedor sem auth_ok (como a IA local): nunca pode receber resultado de outro."""
+    """A provider without auth_ok must never receive a previous provider's result."""
     key = name = "semauth"
 
     def exe(self):
@@ -120,7 +120,7 @@ def auth_log():
 # ---------------------------------------------------------------------------
 
 def test_auth_overlap():
-    # C13/C18: um check lento substituído por um rápido; o lento não pode emitir nada
+    # Suppress a superseded authentication check.
     slow = FakeCli("lento", delay=1.5, logged=False)
     fast = FakeCli("rapido", delay=0.0, logged=True)
     auth, log = auth_log()
@@ -135,7 +135,7 @@ def test_auth_overlap():
 
 
 def test_auth_switch_to_provider_without_auth_ok():
-    # C18 (a): check de CLI em andamento e troca para um provedor sem auth_ok
+    # Switch to a provider without auth_ok while a check is running.
     slow = FakeCli("lento", delay=1.0)
     auth, log = auth_log()
     auth.run(slow)
@@ -146,7 +146,7 @@ def test_auth_switch_to_provider_without_auth_ok():
 
 
 def test_auth_stale_catalog():
-    # C13/C18 (b): o catálogo da IA local termina depois de trocar para um CLI
+    # Ignore a local catalog result after switching to a CLI.
     class FakeCatalog(QtCore.QObject):
         ready = QtCore.Signal(bool, str)
 
@@ -175,7 +175,7 @@ def test_auth_stale_catalog():
         check("auth: catálogo velho não vira resultado do CLI",
               log == [(False, "claude não está conectado.")], log)
         log.clear()
-        auth.run(local)                       # voltou para a IA local: o mesmo catálogo vale de novo
+        auth.run(local)                       # Reuse the catalog after switching back to local AI.
         check("auth: catálogo volta a valer ao voltar para a local",
               wait(lambda: log) and log == [(True, "Ollama falso")], log)
     finally:
@@ -186,7 +186,7 @@ def test_auth_stale_catalog():
 
 
 def test_auth_failed_to_start():
-    # C15: FailedToStart no check não pode deixar "verificando…" para sempre
+    # A failed start must clear the checking state.
     auth, log = auth_log()
     auth.run(FakeCli("quebrado", exe=MISSING_EXE))
     ok = wait(lambda: log, 5.0)
@@ -206,7 +206,7 @@ def runner_log(prov):
 
 
 def test_runner_failed_to_start():
-    # C15: processo do turno que não inicia => failed() em português, nada pendurado
+    # Report a localized error when a turn cannot start.
     prov = FakeCli("quebrado", exe=MISSING_EXE)
     runner, log = runner_log(prov)
     runner.send("oi")
@@ -220,7 +220,7 @@ def test_runner_failed_to_start():
 
 
 def test_runner_normal_turn_and_first_turn():
-    # sanidade do send() + C14: first_turn segue a falta de sessão, não o contador de turnos
+    # Determine first-turn state from the session ID.
     prov = FakeCli("falso")
     runner, log = runner_log(prov)
     prov.mode = "fail"
@@ -244,7 +244,7 @@ def test_runner_normal_turn_and_first_turn():
 
 
 def test_agy_session_from_step_update():
-    # C14: o id da conversa também vem no step_update
+    # Capture the conversation ID from step_update.
     runner = B.ClaudeRunner()
     B.AntigravityProvider().handle({"event": "step_update", "step_update": {
         "conversation_id": "conv-9", "step_index": 0, "step_type": "agent_response", "text_delta": "Oi"}}, runner)
@@ -256,7 +256,7 @@ def test_agy_session_from_step_update():
 
 
 def test_codex_sandbox_every_turn():
-    # C32: sandbox só leitura também no "exec resume"
+    # Keep resumed Codex turns read-only.
     codex = B.CodexProvider()
     first, _, _ = codex.build("oi", "", False, None, True, TMP)
     resumed, _, _ = codex.build("oi", "", False, "thread-1", False, TMP)
@@ -269,7 +269,7 @@ def test_codex_sandbox_every_turn():
 
 
 def test_codex_images_with_commas():
-    # C33: cada imagem num par -i próprio; vírgula no caminho vira cópia sem vírgula
+    # Use one -i per image and copy comma-containing paths.
     folder = os.path.join(TMP, "fotos, junho")
     os.makedirs(folder, exist_ok=True)
     a = os.path.join(folder, "vista frontal, v2.png")
@@ -295,8 +295,39 @@ def test_codex_images_with_commas():
     check("codex: -i logo depois do exec", args[:2] == ["exec", "-i"], args[:3])
 
 
+def test_codex_mcp_transport():
+    try:
+        import tomllib  # noqa: F401
+    except ImportError:
+        return
+
+    home = tempfile.mkdtemp(prefix="codex_home_", dir=TMP)
+    with patch.dict(os.environ, {"CODEX_HOME": home}):
+        codex = B.CodexProvider()
+        for session in (None, "thread-1"):
+            args, _, _ = codex.build("oi", "", False, session, not session, None)
+            check("codex: uses stdio when no HTTP bridge is configured",
+                  any(arg.startswith("mcp_servers.freecad.command=") for arg in args))
+
+        with open(os.path.join(home, "config.toml"), "w", encoding="utf-8") as config:
+            config.write('[mcp_servers.freecad]\nurl = "http://127.0.0.1:1/mcp"\n')
+        for session in (None, "thread-1"):
+            args, _, _ = codex.build("oi", "", False, session, not session, None)
+            check("codex: preserves the configured HTTP transport",
+                  not any(arg.startswith(("mcp_servers.freecad.command=", "mcp_servers.freecad.args="))
+                          for arg in args))
+            check("codex: delegates local Python review to the bridge",
+                  'mcp_servers.freecad.tools.execute_python.approval_mode="approve"' in args
+                  and 'mcp_servers.freecad.tools.get_output_page.approval_mode="approve"' in args)
+        with open(os.path.join(home, "config.toml"), "a", encoding="utf-8") as config:
+            config.write('default_tools_approval_mode = "prompt"\n')
+        args, _, _ = codex.build("oi", "", False, None, True, None)
+        check("codex: respects the configured approval mode",
+              not any(arg.startswith("mcp_servers.freecad.tools.") for arg in args))
+
+
 def test_local_selection_flag():
-    # C17: o runner repassa ao agente local a escolha do chip "Ignorando" (a IA local monta o contexto)
+    # Forward selection exclusions to the local agent.
     class FakeLocal:
         key, name, in_process = "local", "IA local", True
 
@@ -319,7 +350,8 @@ def run_all():
     for test in (test_auth_overlap, test_auth_switch_to_provider_without_auth_ok, test_auth_stale_catalog,
                  test_auth_failed_to_start, test_runner_failed_to_start,
                  test_runner_normal_turn_and_first_turn, test_agy_session_from_step_update,
-                 test_codex_sandbox_every_turn, test_codex_images_with_commas, test_local_selection_flag):
+                 test_codex_sandbox_every_turn, test_codex_images_with_commas, test_codex_mcp_transport,
+                 test_local_selection_flag):
         try:
             test()
         except Exception:

@@ -1,21 +1,23 @@
-"""Tela para rabiscar por cima de uma imagem (vista do FreeCAD, print, foto ou folha em branco)."""
+"""Annotate a FreeCAD view, screenshot, photo, or blank sheet."""
 
 try:
-    from PySide import QtCore, QtGui, QtWidgets          # shim do FreeCAD
-except ImportError:                                       # testes offscreen fora do FreeCAD
+    from PySide import QtCore, QtGui, QtWidgets          # FreeCAD compatibility shim
+except ImportError:                                       # Offscreen tests outside FreeCAD
     from PySide6 import QtCore, QtGui, QtWidgets
+
+from chatcad_i18n import tr
 
 import chatcad_icons as I
 import chatcad_theme as TH
 from chatcad_theme import T
 
-COLORS = [("Vermelho", "#ff3b30"), ("Azul", "#2f7bff"), ("Verde", "#34c759"),
-          ("Amarelo", "#ffd60a"), ("Preto", "#111111")]
-SIZES = [("Fino", 3), ("Médio", 6), ("Grosso", 12)]
+COLORS = [(tr('Red'), "#ff3b30"), (tr('Blue'), "#2f7bff"), (tr('Green'), "#34c759"),
+          (tr('Yellow'), "#ffd60a"), (tr('Black'), "#111111")]
+SIZES = [(tr('Thin'), 3), (tr('Medium'), 6), (tr('Thick'), 12)]
 
 
 class Canvas(QtWidgets.QWidget):
-    """Mostra a imagem ajustada ao espaço e guarda os traços numa camada do tamanho original."""
+    """Fit the image to the widget and store strokes on an original-size layer."""
 
     changed = QtCore.Signal()
 
@@ -26,7 +28,7 @@ class Canvas(QtWidgets.QWidget):
         self.ink.fill(QtCore.Qt.transparent)
         self.undo_stack = []
         self.redo_stack = []
-        self._pending = None          # cópia da tinta no clique; só vira passo de desfazer se algo for desenhado
+        self._pending = None          # Capture the initial layer but only commit undo if the click creates a stroke.
         self.color = QtGui.QColor(COLORS[0][1])
         self.pen_width = SIZES[1][1]
         self.tool = "pen"  # pen | line | arrow | text
@@ -38,10 +40,10 @@ class Canvas(QtWidgets.QWidget):
         self.setCursor(QtCore.Qt.CrossCursor)
         self.setMouseTracking(True)
 
-    # geometria tela <-> imagem ------------------------------------------------
+    # Widget and image coordinates
     def _target(self):
         img = self.base.size()
-        room = (self.size() - QtCore.QSize(32, 32)).expandedTo(QtCore.QSize(1, 1))   # respiro em volta
+        room = (self.size() - QtCore.QSize(32, 32)).expandedTo(QtCore.QSize(1, 1))   # Leave padding around the image.
         scaled = img.scaled(room, QtCore.Qt.KeepAspectRatio)
         x = (self.width() - scaled.width()) / 2
         y = (self.height() - scaled.height()) / 2
@@ -49,27 +51,27 @@ class Canvas(QtWidgets.QWidget):
 
     def _to_img(self, pos):
         r = self._target()
-        if self.base.isNull() or r.width() <= 0 or r.height() <= 0:     # imagem vazia: sem escala
+        if self.base.isNull() or r.width() <= 0 or r.height() <= 0:     # An empty image has no scale.
             return QtCore.QPointF(pos)
         sx = self.base.width() / r.width()
         sy = self.base.height() / r.height()
         return QtCore.QPointF((pos.x() - r.x()) * sx, (pos.y() - r.y()) * sy)
 
     def _pen(self):
-        # espessura proporcional à imagem, para o traço não sumir em prints grandes
+        # Scale pen width with the image to keep marks visible in large screenshots.
         scale = max(1.0, self.base.width() / 900.0)
         pen = QtGui.QPen(self.color, self.pen_width * scale, QtCore.Qt.SolidLine,
                          QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin)
         return pen
 
-    # desenho -----------------------------------------------------------------
+    # Drawing
     def _push_undo(self, snapshot=None):
         self.undo_stack.append(self.ink.copy() if snapshot is None else snapshot)
         del self.undo_stack[:-30]
         self.redo_stack = []
 
     def _commit_pending(self):
-        """Primeiro traço de verdade desde o clique: aí sim entra no desfazer (e zera o refazer)."""
+        """Record undo and clear redo when the first stroke is drawn."""
         if self._pending is not None:
             self._push_undo(self._pending)
             self._pending = None
@@ -111,11 +113,11 @@ class Canvas(QtWidgets.QWidget):
             return
         p = self._to_img(e.position())
         if self.tool == "text":
-            dlg = QtWidgets.QInputDialog(self)                 # herda a folha do diálogo (ccSketch)
-            dlg.setWindowTitle("Texto")
-            dlg.setLabelText("O que escrever (ex.: 60 mm):")
-            dlg.setOkButtonText("Inserir")
-            dlg.setCancelButtonText("Cancelar")
+            dlg = QtWidgets.QInputDialog(self)                 # Inherit the sketch dialog stylesheet.
+            dlg.setWindowTitle(tr('Text'))
+            dlg.setLabelText(tr('Text to insert (e.g. 60 mm):'))
+            dlg.setOkButtonText(tr('Insert'))
+            dlg.setCancelButtonText(tr('Cancel'))
             ok = dlg.exec() == QtWidgets.QDialog.Accepted
             text = dlg.textValue()
             if ok and text.strip():
@@ -132,7 +134,7 @@ class Canvas(QtWidgets.QWidget):
                 self.update()
                 self.changed.emit()
             return
-        self._pending = self.ink.copy()       # clique sem traço não gasta desfazer nem apaga o refazer
+        self._pending = self.ink.copy()       # An empty click preserves undo and redo history.
         self.drawing = True
         self.start = self.last = p
 
@@ -210,7 +212,7 @@ class Canvas(QtWidgets.QWidget):
 
 
 class Swatch(QtWidgets.QAbstractButton):
-    """Bolinha de cor (QSS não desenha anel com afastamento, então é pintada à mão)."""
+    """Draw a color swatch with a separated focus ring."""
 
     def __init__(self, name, hexa, parent=None):
         super().__init__(parent)
@@ -235,14 +237,14 @@ class Swatch(QtWidgets.QAbstractButton):
             p.setPen(QtGui.QPen(QtGui.QColor(ring), 1.5))
             p.setBrush(QtCore.Qt.NoBrush)
             p.drawEllipse(r.adjusted(0.75, 0.75, -0.75, -0.75))
-        p.setPen(QtGui.QPen(QtGui.QColor(T["border3"]), 1))          # contorno: preto continua visível
+        p.setPen(QtGui.QPen(QtGui.QColor(T["border3"]), 1))          # Keep black visible with an outline.
         p.setBrush(self.color)
         p.drawEllipse(r.adjusted(4, 4, -4, -4))
         p.end()
 
 
 def segmented(parent, items, show_text):
-    """Botões exclusivos num trilho. items: (chave, ícone, rótulo, atalho)."""
+    """Create a group of exclusive buttons from (key, icon, label, shortcut) items."""
     frame = QtWidgets.QFrame()
     frame.setObjectName("ccSeg")
     frame.setAttribute(QtCore.Qt.WA_StyledBackground)
@@ -296,13 +298,13 @@ def flat_btn(icon_name, text, tip):
 
 
 class SketchDialog(QtWidgets.QDialog):
-    def __init__(self, image, title="Desenhar", parent=None):
+    def __init__(self, image, title=tr('Draw'), parent=None):
         super().__init__(parent)
         TH.ensure()
         self.setWindowTitle(f"Chat CAD — {title}")
         self.setObjectName("ccSketch")
         self.setAttribute(QtCore.Qt.WA_StyledBackground)
-        self.setStyleSheet(TH.load_qss())          # filho da janela principal: não herda a folha do dock
+        self.setStyleSheet(TH.load_qss())          # The dialog is parented to the main window and needs its own stylesheet.
         self.setFont(TH.ui_font(13))
         self.canvas = Canvas(image)
 
@@ -312,10 +314,10 @@ class SketchDialog(QtWidgets.QDialog):
         h = QtWidgets.QHBoxLayout(bar)
         h.setContentsMargins(12, 8, 12, 8)
         h.setSpacing(12)
-        tools, self.tool_buttons = segmented(self, [("pen", "pencil", "Caneta", "P"),
-                                                    ("line", "line", "Linha", "L"),
-                                                    ("arrow", "arrow", "Seta", "S"),
-                                                    ("text", "type", "Texto", "T")], show_text=True)
+        tools, self.tool_buttons = segmented(self, [("pen", "pencil", tr('Pen'), "P"),
+                                                    ("line", "line", tr('Line'), "L"),
+                                                    ("arrow", "arrow", tr('Arrow'), "S"),
+                                                    ("text", "type", tr('Text'), "T")], show_text=True)
         for k, b in self.tool_buttons.items():
             b.clicked.connect(lambda _=False, k=k: setattr(self.canvas, "tool", k))
         self.tool_buttons["pen"].setChecked(True)
@@ -334,7 +336,7 @@ class SketchDialog(QtWidgets.QDialog):
             colors.addWidget(s)
             self.swatches.append(s)
 
-        # espessura com Ctrl+1/2/3 (1-5 são as cores)
+        # Ctrl+1/2/3 selects pen size. The number keys select colors.
         size_items = [(w, ic, label, f"Ctrl+{n}")
                       for n, (ic, (label, w)) in enumerate(zip(("dot-s", "dot-m", "dot-l"), SIZES), 1)]
         sizes, self.size_buttons = segmented(self, size_items, show_text=False)
@@ -342,13 +344,13 @@ class SketchDialog(QtWidgets.QDialog):
             b.clicked.connect(lambda _=False, w_=w_: setattr(self.canvas, "pen_width", w_))
         self.size_buttons[SIZES[1][1]].setChecked(True)
 
-        self.undo_btn = flat_btn("undo", "Desfazer", "Desfazer (Ctrl+Z)")
+        self.undo_btn = flat_btn("undo", tr('Undo'), "Desfazer (Ctrl+Z)")
         self.undo_btn.setShortcut(QtGui.QKeySequence.Undo)
         self.undo_btn.clicked.connect(self.canvas.undo)
-        self.redo_btn = flat_btn("redo", "Refazer", "Refazer (Ctrl+Y)")
+        self.redo_btn = flat_btn("redo", tr('Redo'), "Refazer (Ctrl+Y)")
         self.redo_btn.setShortcut(QtGui.QKeySequence("Ctrl+Y"))
         self.redo_btn.clicked.connect(self.canvas.redo)
-        self.clear_btn = clear = flat_btn("trash", "Limpar", "Apagar todos os traços")
+        self.clear_btn = clear = flat_btn("trash", tr('Clear'), tr('Remove all marks'))
         clear.clicked.connect(self.canvas.clear)
         self.canvas.changed.connect(self._sync_history)
         h.addWidget(tools)
@@ -368,22 +370,22 @@ class SketchDialog(QtWidgets.QDialog):
         f.setContentsMargins(16, 10, 12, 10)
         f.setSpacing(8)
         f.addWidget(I.icon_label("info", T["text3"], 14))
-        hint = QtWidgets.QLabel("Marque onde quer a mudança e escreva as medidas. Depois descreva o pedido no chat.")
+        hint = QtWidgets.QLabel(tr('Mark where you want the change and add dimensions. Then describe the request in the chat.'))
         hint.setObjectName("ccHint")
         hint.setWordWrap(True)
         f.addWidget(hint, 1)
-        cancel = QtWidgets.QPushButton("Cancelar")
+        cancel = QtWidgets.QPushButton(tr('Cancel'))
         cancel.setObjectName("ccSecondary")
         cancel.setCursor(QtCore.Qt.PointingHandCursor)
         cancel.setAutoDefault(False)
         cancel.clicked.connect(self.reject)
-        ok = QtWidgets.QPushButton("Anexar ao chat")
+        ok = QtWidgets.QPushButton(tr('Attach to chat'))
         ok.setObjectName("ccPrimary")
         ok.setCursor(QtCore.Qt.PointingHandCursor)
         ok.setDefault(True)
         ok.setIcon(I.icon("paperclip", T["inverse_text"], 14))
         ok.setIconSize(QtCore.QSize(14, 14))
-        ok.setToolTip("Anexar ao chat (Ctrl+Enter)")
+        ok.setToolTip(tr('Attach to chat (Ctrl+Enter)'))
         ok.clicked.connect(self.accept)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Return"), self, activated=self.accept)
         f.addWidget(cancel)
@@ -396,12 +398,12 @@ class SketchDialog(QtWidgets.QDialog):
         lay.addWidget(self.canvas, 1)
         lay.addWidget(foot)
         self._sync_history()
-        # foco inicial no desenho (anéis de foco só aparecem navegando com Tab)
+        # Focus the canvas without displaying keyboard focus rings initially.
         self.canvas.setFocusPolicy(QtCore.Qt.ClickFocus)
         self.canvas.setFocus(QtCore.Qt.OtherFocusReason)
 
-        # janela estreita (notebook com escala 125-150 %): ferramentas só com ícone (a dica tem o nome).
-        # A barra aceita encolher até a largura "só ícones"; o resizeEvent troca o estilo.
+        # Use icon-only controls on narrow or high-DPI windows.
+        # Switch the toolbar layout when resizing.
         self._bar, self._compact = bar, None
         self._set_compact(True)
         compact_w = bar.minimumSizeHint().width()
@@ -421,7 +423,7 @@ class SketchDialog(QtWidgets.QDialog):
         for b in list(self.tool_buttons.values()) + [self.undo_btn, self.redo_btn, self.clear_btn]:
             b.setToolButtonStyle(style)
             TH.set_prop(b, "iconOnly", on)
-        for b in self.size_buttons.values():           # espessuras: sempre só ícone
+        for b in self.size_buttons.values():           # Always use icons for pen widths.
             TH.set_prop(b, "iconOnly", True)
 
     def resizeEvent(self, e):
@@ -438,7 +440,7 @@ class SketchDialog(QtWidgets.QDialog):
 
 
 def blank_sheet(w=1400, h=1000):
-    """Folha branca quadriculada (1 quadrado = referência visual, sem escala real)."""
+    """Create a gridded reference sheet. The grid has no physical scale."""
     img = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32)
     img.fill(QtGui.QColor("#ffffff"))
     painter = QtGui.QPainter(img)
