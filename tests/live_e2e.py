@@ -1,8 +1,7 @@
-"""Ponta a ponta: Ollama de verdade + ferramentas de verdade + laço Qt, no freecadcmd (sem janela).
-  set FREECAD_USER_HOME=<pasta temporária>  &  set CHATCAD_TESTS=<repo>/tests
-  set CHATCAD_MODEL=qwen3:8b  &  set CHATCAD_PROMPT=...
-  freecadcmd -c "exec(open(r'<repo>/tests/live_e2e.py', encoding='utf-8').read())"
-Lento de propósito (CPU): 3-10 min. Gera tests/live_result_<modelo>.txt para o README."""
+"""Run an end-to-end Ollama and FreeCAD tool test in freecadcmd. Set FREECAD_USER_HOME to a
+temporary directory, CHATCAD_TESTS to the tests directory, and optionally set CHATCAD_MODEL
+and CHATCAD_PROMPT. The run can take several minutes and writes a report under tests.
+"""
 import json
 import os
 import sys

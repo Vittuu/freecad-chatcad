@@ -1,11 +1,10 @@
-"""Testes do laço do agente (Qt + HTTP de verdade) contra um servidor falso que imita o Ollama.
-Rodar com o Python do FreeCAD (tem PySide6), sem abrir o FreeCAD:
-  set QT_QPA_PLATFORM=offscreen
-  "<FreeCAD>/bin/python.exe" -I tests/qt_test_agent.py
+"""Test the Qt agent against a fake Ollama HTTP server. Run tests/qt_test_agent.py with
+FreeCAD's bundled Python and QT_QPA_PLATFORM=offscreen.
 """
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -17,6 +16,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtCore, QtGui  # noqa: E402
 
+from unittest.mock import patch
+
+# Keep the Portuguese text fixtures independent of the actual FreeCAD preference.
+patch("chatcad_i18n.language", return_value="pt-BR").start()
 import chatcad_llm as L  # noqa: E402
 import chatcad_local as LC  # noqa: E402
 
@@ -29,11 +32,11 @@ def check(name, cond, info=""):
 
 
 # ---------------------------------------------------------------------------
-# servidor falso
+# Mock Ollama server
 # ---------------------------------------------------------------------------
 
 class Script:
-    responses = []      # [(status, [linhas json], atraso_por_linha)]
+    responses = []      # HTTP status, JSON lines, delay per line
     requests = []
     disconnects = 0
 
@@ -113,7 +116,7 @@ BASE = f"http://127.0.0.1:{SERVER.server_address[1]}"
 
 
 # ---------------------------------------------------------------------------
-# ferramentas falsas (o FreeCAD de verdade é testado em fc_test_tools.py)
+# Mock CAD tools. fc_test_tools.py covers real FreeCAD operations.
 # ---------------------------------------------------------------------------
 
 class FakeTools:
@@ -130,7 +133,7 @@ class FakeTools:
     def end_turn(self, save=True):
         return "Documento salvo."
 
-    selected = ""         # seleção que o "usuário" tem no FreeCAD (vai no contexto se não for ignorada)
+    selected = ""         # Include the simulated selection in context unless the user ignores it.
 
     def context_text(self):
         ctx = "Documento ativo: Teste (não salvo)\nDocumento vazio."
@@ -138,9 +141,9 @@ class FakeTools:
             ctx += "\nSeleção do usuário:\n- " + FakeTools.selected
         return ctx
 
-    problems = ""         # problemas que o "documento" tem agora (mesmo formato do final_warnings)
-    effects = {}          # código do run_python -> novo valor de problems
-    during = None         # chamado dentro da ferramenta (simula Gui.updateGui bombeando eventos)
+    problems = ""         # Current document warnings in final_warnings format.
+    effects = {}          # Map run_python source to updated warnings.
+    during = None         # Simulate Gui.updateGui processing events within a tool.
 
     def final_warnings(self):
         if not (self.turn and self.turn.get("changed")):
@@ -202,13 +205,13 @@ def text_of(log):
 
 
 def turn_nudges(agent):
-    """Empurrões só do último turno (depois do último pedido de verdade do usuário)."""
+    """Return nudge messages from the latest user turn."""
     start = max(i for i, m in enumerate(agent.messages) if m["role"] == "user" and not m.get("_nudge"))
     return [m["content"] for m in agent.messages[start:] if m.get("_nudge")]
 
 
 def history_ok(messages):
-    """tool só logo depois do assistant com tool_calls (ou de outro tool) e toda chamada respondida."""
+    """Assert that each tool call has a result and results follow their calls."""
     for prev, m in zip(messages, messages[1:]):
         if m["role"] == "tool" and not (prev["role"] == "tool" or prev.get("tool_calls")):
             return False
@@ -218,13 +221,13 @@ def history_ok(messages):
 
 
 def run_all():
-    # catálogo: versão, modelos com ferramentas, visão marcada
+    # Check version, tool support, and vision capabilities.
     prov, agent, log, got = make_agent()
     check("catalog_ok", got and got[0][0] and "Ollama 0.40.2" in got[0][1], got)
     check("catalog_rank", [v for _, v in prov.models()] == ["qwen3:8b", "qwen2.5:7b"], prov.models())
     check("vision_auto", prov.vision_model("qwen3:8b") == "gemma3:4b", prov.vision_model("qwen3:8b"))
 
-    # 1. ferramenta -> resposta final; sinais na ordem e histórico válido
+    # Check signal ordering and history after a tool call and final response.
     Script.requests.clear()
     Script.responses[:] = [tool_reply("run_python", {"code": "x = 1", "resumo": "teste"}),
                            text_reply("Pronto: criei a peça.")]
@@ -245,7 +248,7 @@ def run_all():
           and Script.requests[0]["think"] is False, Script.requests[0].get("options"))
     check("prefix_stable", Script.requests[0]["messages"][:2] == Script.requests[1]["messages"][:2])
 
-    # 2. JSON quebrado na chamada (erro do servidor) -> pede de novo e segue
+    # Retry a malformed server tool call.
     log.clear()
     Script.responses[:] = [(500, [{"error": "error parsing tool call: raw='{\"code\": \"x'"}], 0),
                            tool_reply("run_python", {"code": "y = 2"}, "call_2"),
@@ -255,7 +258,7 @@ def run_all():
     check("badjson_retry", log[-1][0] == "finished" and agent.tools().calls[-1] == ("run_python", {"code": "y = 2"}), log)
     check("badjson_nudge", any(m.get("_nudge") for m in agent.messages))
 
-    # 3. chamada escrita como texto: executa e não aparece no chat
+    # Execute textual tool calls without showing them in chat.
     log.clear()
     Script.responses[:] = [text_reply('<tool_call> {"name": "get_document", "arguments": {}} </tool_call>'),
                            text_reply("O documento está vazio.")]
@@ -264,8 +267,8 @@ def run_all():
     check("textcall_exec", agent.tools().calls[-1][0] == "get_document", agent.tools().calls[-1])
     check("textcall_hidden", "tool_call" not in text_of(log), text_of(log))
 
-    # 4. modelo mostra código em vez de chamar (caso real do qwen2.5:7b) -> roda como run_python,
-    #    e o bloco de código não aparece no chat, mesmo chegando aos pedaços
+    # Handle a FreeCAD code block as run_python.
+    # Hide it even when it arrives in chunks.
     log.clear()
     shown = "Vou criar:\n```python\ncaixa = doc.addObject('Part::Box', 'Caixa')\n```\nPronto."
     Script.responses[:] = [(200, [line({"content": shown[i:i + 4]}) for i in range(0, len(shown), 4)]
@@ -279,7 +282,7 @@ def run_all():
     check("code_block_hidden", "addObject" not in text_of(log) and "```" not in text_of(log)
           and "Vou criar:" in text_of(log), text_of(log))
 
-    # 5. modo Planejar bloqueia ferramenta que altera
+    # Plan mode rejects mutating tools.
     log.clear()
     Script.responses[:] = [tool_reply("run_python", {"code": "z = 3"}, "call_5"), text_reply("Proposta: ...")]
     n_calls = len(agent.tools().calls)
@@ -290,14 +293,14 @@ def run_all():
     check("plan_prompt", Script.requests[-2]["messages"][-1]["content"].startswith("[Modo Planejar]")
           or any(m["content"].startswith("[Modo Planejar]") for m in Script.requests[-2]["messages"] if m["role"] == "user"))
 
-    # 6. limite de passos
+    # Stop at the step limit.
     prov2, agent2, log2, _ = make_agent(max_steps=2)
     Script.responses[:] = [tool_reply("get_document", {}, f"c{i}") for i in range(2)]
     agent2.send("loop", model="qwen3:8b")
     wait(ended(log2))
     check("max_steps", "Parei depois de 2 passos" in text_of(log2) and log2[-1][0] == "finished", log2)
 
-    # 7. pensamento vira uma linha "Pensando" antes do texto
+    # Show reasoning before the response.
     log.clear()
     Script.responses[:] = [(200, [line({"thinking": "hmm "}), line({"thinking": "ok"}), line({"content": "Oi"}),
                                   line(done=True)], 0.01)]
@@ -306,7 +309,7 @@ def run_all():
     names = [e[2] for e in log if e[0] == "start"]
     check("thinking_row", names[:1] == ["thinking"] and agent.messages[-1].get("thinking") is None, log)
 
-    # 8. parar no meio do stream: sem "finished", servidor vê a desconexão, histórico fechado
+    # Stopping disconnects the stream and finalizes history without finished.
     log.clear()
     Script.disconnects = 0
     Script.responses[:] = [(200, [line({"content": "palavra "})] * 200 + [line(done=True)], 0.05)]
@@ -320,7 +323,7 @@ def run_all():
     check("stop_history", agent.messages[-1]["role"] == "assistant" and "interrompido" in agent.messages[-1]["content"],
           agent.messages[-1])
 
-    # 9. parar com tool_calls pendentes: chamadas ganham resultado "não executado"
+    # Fill outstanding calls with not-executed results on stop.
     log.clear()
     Script.responses[:] = [(200, [line({"tool_calls": [
         {"id": "a", "function": {"name": "get_document", "arguments": {}}},
@@ -332,25 +335,25 @@ def run_all():
     answered = {m["tool_call_id"] for m in agent.messages if m["role"] == "tool"}
     check("stop_pairs", called <= answered, (called, answered))
 
-    # 10. ponte de visão: gemma descreve, a descrição entra no pedido do modelo de ferramentas
+    # Inject a vision model's image description into the tool-capable model's request.
     log.clear()
-    img_path = os.path.join(HERE, "_tmp_img.png")
-    img = QtGui.QImage(64, 48, QtGui.QImage.Format_RGB32)
-    img.fill(QtGui.QColor("red"))
-    img.save(img_path)
-    Script.requests.clear()
-    Script.responses[:] = [(200, [{"message": {"role": "assistant", "content": "Um retângulo vermelho, 60 mm."}}], 0),
-                           text_reply("Entendi a imagem.")]
-    agent.send("veja", model="qwen3:8b", images=[img_path])
-    wait(ended(log))
-    os.remove(img_path)
+    with tempfile.TemporaryDirectory(prefix="chatcad_vision_test_") as folder:
+        img_path = os.path.join(folder, "image.png")
+        img = QtGui.QImage(64, 48, QtGui.QImage.Format_RGB32)
+        img.fill(QtGui.QColor("red"))
+        assert img.save(img_path), "Could not save the vision test image"
+        Script.requests.clear()
+        Script.responses[:] = [(200, [{"message": {"role": "assistant", "content": "Um retângulo vermelho, 60 mm."}}], 0),
+                               text_reply("Entendi a imagem.")]
+        agent.send("veja", model="qwen3:8b", images=[img_path])
+        wait(ended(log))
     check("vision_first_call", Script.requests[0]["model"] == "gemma3:4b" and Script.requests[0]["messages"][0]["images"],
           Script.requests[0].get("model"))
     check("vision_injected", "retângulo vermelho" in Script.requests[1]["messages"][-1]["content"],
           Script.requests[1]["messages"][-1]["content"][-200:])
     check("vision_row", any(e[0] == "start" and e[2] == "describe_image" for e in log), log)
 
-    # 11. servidor fora do ar
+    # Report an unavailable server.
     prov3 = LC.LocalProvider(LC.Settings(store=dict(base_url="http://127.0.0.1:9", catalog=prov.settings()["catalog"])))
     agent3 = LC.LocalAgent(prov3, tools=FakeTools())
     fails = []
@@ -365,7 +368,7 @@ def run_all():
     wait(lambda: got3)
     check("catalog_down", got3 and got3[0][0] is False, got3)
 
-    # 12. o mesmo código que falhou, repetido: roda só 1 vez, avisa na 2a e para na 3a
+    # Retry an identical failed call once and stop after three attempts.
     log.clear()
     Script.responses[:] = [tool_reply("run_python", {"code": "falha"}, f"r{i}") for i in range(3)]
     before = len(agent.tools().calls)
@@ -376,7 +379,7 @@ def run_all():
     sent_tool_msgs = [m["content"] for m in agent.messages if m["role"] == "tool"][-3:]
     check("repeat_warning", "exatamente o mesmo código" in sent_tool_msgs[1], sent_tool_msgs)
 
-    # 13. portão final: "pronto" com a peça quebrada -> um empurrão, o modelo corrige e aí termina
+    # After a new geometry warning, let the model correct the part.
     log.clear()
     FakeTools.problems = ""
     FakeTools.effects = {"a = 1": "2 peças visíveis separadas (Cilindro, Furo)", "corte = 1": ""}
@@ -388,8 +391,8 @@ def run_all():
     check("final_gate", log[-1][0] == "finished" and agent.tools().calls[-1][1] == {"code": "corte = 1"}
           and any("2 peças visíveis" in n for n in nudges) and "Pronto." not in text_of(log), text_of(log))
 
-    # 14. modelo diz "corrigi" sem executar (caso real do qwen2.5:7b): 2o aviso mais duro e,
-    #     se continuar quebrado, o painel avisa o usuário de verdade
+    # Escalate the warning if the model claims success without running a tool.
+    # Notify the user if the issue persists.
     log.clear()
     FakeTools.problems = ""
     FakeTools.effects = {"b = 1": "2 peças visíveis separadas (Cilindro, Furo)"}
@@ -402,7 +405,7 @@ def run_all():
     check("honest_note", "verificação automática" in text_of(log) and "2 peças visíveis" in text_of(log)
           and log[-1][0] == "finished", text_of(log))
 
-    # 14b. C1: o modelo explica que as peças separadas são de propósito: aceita, sem ordem de "corrigir"
+    # Accept an explanation of intentional separate solids.
     log.clear()
     FakeTools.problems = ""
     FakeTools.effects = {"tampa = 1": "2 peças visíveis separadas (Caixa, Tampa)"}
@@ -416,7 +419,7 @@ def run_all():
           and len(nudges) == 1 and not any(n.startswith("Nada mudou") for n in nudges)
           and "de propósito" in text_of(log), (nudges, len(Script.requests), text_of(log)))
 
-    # 14c. C1: problema que já existia antes do turno não é cobrado do modelo
+    # Ignore warnings that predate the turn.
     log.clear()
     FakeTools.problems = "Velho: forma inválida"
     FakeTools.effects = {}
@@ -426,7 +429,7 @@ def run_all():
     wait(ended(log))
     check("gate_ignores_old_problems", log[-1][0] == "finished" and not turn_nudges(agent)
           and len(Script.requests) == 2 and "Furo feito." in text_of(log), (turn_nudges(agent), text_of(log)))
-    # ...mas um problema novo no mesmo documento ainda é barrado
+    # Still catch new warnings on the same document.
     log.clear()
     FakeTools.effects = {"quebra = 1": "Velho: forma inválida; Novo: forma inválida"}
     Script.responses[:] = [tool_reply("run_python", {"code": "quebra = 1"}, "v2"), text_reply("Pronto."),
@@ -439,8 +442,8 @@ def run_all():
           and "Velho:" not in nudges[0], nudges)
     FakeTools.problems, FakeTools.effects = "", {}
 
-    # 15. resposta cortada no limite de tamanho no meio da chamada (caso real do qwen3:8b com uma
-    #     peça grande): nada executado -> pede para fazer em etapas, o modelo obedece e termina
+    # A truncated tool call runs no code.
+    # Prompt the model to finish the remaining work in steps.
     log.clear()
     cut_reply = (200, [line({"content": ""}), line(done=True, done_reason="length")], 0.01)
     Script.requests.clear()
@@ -455,8 +458,8 @@ def run_all():
     check("too_long_sent", any(m.get("content") == L.NUDGE_TOO_LONG for m in Script.requests[1]["messages"]),
           [m["role"] for m in Script.requests[1]["messages"]])
 
-    # 15b. chamada vazada como texto no formato XML do qwen3.5, depois de um texto já mostrado:
-    #      executa e o XML nunca aparece no chat
+    # Handle a Qwen3.5 XML tool call after streamed prose.
+    # Keep the XML out of the rendered response.
     log.clear()
     xml = ("Vou criar a placa.\n<tool_call>\n<function=run_python>\n<parameter=code>\nxml_placa = 2\n"
            "</parameter>\n</function>\n</tool_call>")
@@ -470,15 +473,15 @@ def run_all():
     check("xml_text_hidden", "<function" not in text_of(log) and "<tool_call>" not in text_of(log)
           and "Vou criar a placa." in text_of(log), text_of(log))
 
-    # 16. cortada 3 vezes seguidas: desiste com aviso (não fica em laço)
+    # Stop after three consecutive truncations and show an explanation.
     log.clear()
     Script.responses[:] = [cut_reply, cut_reply, cut_reply]
     agent.send("outra peça enorme", model="qwen3:8b")
     wait(ended(log))
     check("too_long_gives_up", log[-1][0] == "finished" and "cortada" in text_of(log), text_of(log))
 
-    # 18. C3: a chamada que falhou volta a ser aceita depois que o documento mudou (ex.: criou o
-    #     parâmetro que faltava); e o aviso de repetição cita o erro DAQUELA chamada
+    # Allow a previously failing call after the model changes the document.
+    # The duplicate warning quotes the error from the matching call.
     log.clear()
     before = len(agent.tools().calls)
     Script.responses[:] = [tool_reply("run_python", {"code": "falha"}, "f1"),
@@ -500,7 +503,7 @@ def run_all():
     check("repeat_quotes_own_error", "exatamente o mesmo código" in tool_msgs[2] and "NameError" in tool_msgs[2]
           and "TypeError" not in tool_msgs[2], tool_msgs)
 
-    # 19. D1: corte no meio de um texto normal não vira pedido de "etapas" (termina com o aviso)
+    # A prose response truncated mid-text gets only a length warning.
     log.clear()
     Script.requests.clear()
     prose = (200, [line({"content": "A peça tem uma base "}), line({"content": "larga e"}),
@@ -511,7 +514,7 @@ def run_all():
     check("cut_prose_no_nudge", log[-1][0] == "finished" and len(Script.requests) == 1 and not turn_nudges(agent)
           and "cortada" in text_of(log), (turn_nudges(agent), text_of(log)))
 
-    # 20. D1: cortado só pensando -> pede para pensar menos e desliga o raciocínio no resto do turno
+    # After reasoning exhausts the limit, reduce reasoning for the rest of the turn.
     log.clear()
     Script.requests.clear()
     prov.store.save(think="on")
@@ -525,7 +528,7 @@ def run_all():
           and Script.requests[0].get("think") is True and Script.requests[1].get("think") is False,
           (nudges, [r.get("think") for r in Script.requests]))
 
-    # 21. D5: o usuário pediu para VER o código: o bloco não roda e aparece no chat
+    # Show requested code without executing it.
     log.clear()
     before = len(agent.tools().calls)
     code = "Aqui está:\n```python\nfor o in doc.Objects:\n    doc.removeObject(o.Name)\n```"
@@ -536,7 +539,7 @@ def run_all():
     check("see_code_not_run", log[-1][0] == "finished" and len(agent.tools().calls) == before
           and "removeObject" in text_of(log) and len(Script.requests) == 1, (agent.tools().calls[before:], text_of(log)))
 
-    # 22. C22: chamada no formato do Llama 3.x (<function=nome>{json}</function>) executa com os argumentos
+    # Execute Llama 3.x inline function calls with parsed arguments.
     log.clear()
     Script.responses[:] = [text_reply('<function=run_python>{"code": "llama = 1"}</function>'),
                            text_reply("Feito com llama.")]
@@ -545,8 +548,8 @@ def run_all():
     check("llama_text_call", agent.tools().calls[-1] == ("run_python", {"code": "llama = 1"})
           and "<function" not in text_of(log), agent.tools().calls[-1:])
 
-    # 23. C21: parar durante a ferramenta e mandar outro pedido antes de ela voltar: o pedido espera,
-    #     o resto da fila do turno parado não roda e o histórico continua válido
+    # Queue a new request submitted while a stopped tool is finishing.
+    # Skip the old turn's remaining calls and keep the history valid.
     log.clear()
     Script.requests.clear()
     before = len(agent.tools().calls)
@@ -577,7 +580,7 @@ def run_all():
           and agent.messages[-1] == {"role": "assistant", "content": "Novo turno ok."},
           [(m["role"], (m.get("content") or "")[:30]) for m in agent.messages[-6:]])
 
-    # 23b. C17: chip "Ignorando": a seleção não vai no contexto da IA local (nem num envio adiado)
+    # Exclude an ignored selection even for a queued local request.
     FakeTools.selected = 'Pad "Pad" Face6'
     log.clear()
     Script.requests.clear()
@@ -608,13 +611,13 @@ def run_all():
           and "Face6" in Script.requests[0]["messages"][-1]["content"], last)
     FakeTools.selected = ""
 
-    # 24. C24: com "Liberar a memória" ligado o pré-aquecimento não recarrega o modelo
+    # Do not prewarm a model when unloading after each turn is enabled.
     prov5, agent5, log5, _ = make_agent(unload_after=True)
     Script.requests.clear()
     agent5.prewarm("qwen3:8b")
     check("prewarm_respects_unload", not agent5.warm.busy() and not Script.requests, Script.requests)
 
-    # 25. C23: pré-aquecimento de OUTRO modelo não segura o envio (é abortado)
+    # Cancel warming a different model without blocking the request.
     prov6, agent6, log6, _ = make_agent()
     Script.requests.clear()
     Script.responses[:] = [(200, [{"message": {"role": "assistant", "content": ""}, "done": True}], 3.0),
@@ -628,8 +631,8 @@ def run_all():
           and Script.requests[-1]["model"] == "qwen2.5:7b" and not agent6.warm.busy(),
           (time.monotonic() - t0, [r["model"] for r in Script.requests]))
 
-    # 26. C23: parar enquanto espera o pré-aquecimento do mesmo modelo aborta o pré-aquecimento
-    wait(lambda: False, 3.2)                       # o servidor termina o atraso do teste anterior
+    # Stopping while waiting for the current model cancels warm-up.
+    wait(lambda: False, 3.2)                       # Let the mock server finish the preceding delay.
     log6.clear()
     Script.requests.clear()
     Script.responses[:] = [(200, [{"message": {"role": "assistant", "content": ""}, "done": True}], 3.0),
@@ -648,8 +651,8 @@ def run_all():
           (time.monotonic() - t0, log6[-2:]))
     wait(lambda: False, 3.2)
 
-    # 16b. "prometeu e não fez" (caso real do qwen3.5:9b): termina com "Agora vou criar..." sem chamar
-    #      ferramenta -> um empurrão; o modelo executa e termina
+    # Prompt a model that promises an action without calling a tool.
+    # Allow it to execute the promised action and finish.
     log.clear()
     Script.responses[:] = [text_reply("Caixa criada. Agora vou criar a abertura superior."),
                            tool_reply("run_python", {"code": "abertura = 1"}, "p1"),
@@ -659,7 +662,7 @@ def run_all():
     nudges = [m["content"] for m in agent.messages if m.get("_nudge")]
     check("promise_nudge", log[-1][0] == "finished" and L.NUDGE_DO_IT in nudges
           and agent.tools().calls[-1][1].get("code") == "abertura = 1", (log[-2:], nudges[-1:]))
-    # promete de novo depois do empurrão: não entra em laço (só 1 empurrão por pedido)
+    # A second promise does not trigger another nudge in the same request.
     log.clear()
     Script.responses[:] = [text_reply("Agora vou criar a placa."), text_reply("Agora vou criar a placa mesmo.")]
     agent.send("placa", model="qwen3:8b")
@@ -667,7 +670,7 @@ def run_all():
     nudges = [m["content"] for m in agent.messages if m.get("_nudge")]
     check("promise_once", log[-1][0] == "finished" and nudges.count(L.NUDGE_DO_IT) == 2, nudges)
 
-    # 17. reset limpa o histórico
+    # Reset clears the history.
     agent.reset()
     check("reset", agent.messages == [] and not agent.busy())
 

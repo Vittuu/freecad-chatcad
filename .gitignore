@@ -4,3 +4,9 @@ __pycache__/
 .DS_Store
 tests/fc_results.txt
 tests/live_result_*.txt
+
+# Local Chat CAD diagnostics and credentials
+chatcad_*.log
+chatcad_mcp.json
+.env
+.env.local

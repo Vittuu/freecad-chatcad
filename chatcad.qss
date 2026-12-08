@@ -1,11 +1,8 @@
-/* Chat CAD — tema. Tokens @nome trocados por chatcad_theme.load_qss().
-   Aplicado no QDockWidget "ChatCAD" (barra de título + painel + menus + dicas)
-   e de novo em SketchDialog / ImageViewer (filhos da janela principal).
-   Grade 4 px · tipos 11/12/13/15/18 px · raios 4/6/8/10.
-   @brand (laranja) só para marca e "trabalhando"; anéis de foco de teclado = @focus (acento do FreeCAD).
-   ORDEM IMPORTA: regras genéricas primeiro (empate de especificidade = vence a última). */
+/* Chat CAD theme. chatcad_theme.load_qss() expands color tokens.
+   Apply to the dock and to dialogs parented to the main window.
+   Use a 4 px grid and FreeCAD's focus accent. Overlapping rules depend on source order. */
 
-/* ---------- base --------------------------------------------------------------- */
+/* Base */
 QLabel { background: transparent; color: @text; }
 QWidget#ccPanel, QWidget#ccEmpty, QWidget#ccChatHolder, QStackedWidget#ccPages,
 QDialog#ccSketch, QDialog#ccViewer {
@@ -19,12 +16,12 @@ QToolTip {
     padding: 4px 8px; font-size: 12px; font-weight: normal;
 }
 
-/* ---------- reset do que a folha global do FreeCAD injeta ----------------------- */
+/* Reset styles injected by FreeCAD's global stylesheet */
 QPushButton { min-width: 0; min-height: 0; }
 QToolButton { background: transparent; border: 1px solid transparent; padding: 0; }
 QToolButton::menu-indicator, QPushButton::menu-indicator { image: none; width: 0; height: 0; }
 
-/* ---------- barra de título (titleBarWidget do dock) ---------------------------- */
+/* Dock title bar */
 QFrame#ccTitle { background: @title; border: none; border-bottom: 1px solid @border; }
 QLabel#ccBadge {
     background: @inverse; color: @inverse_text; font-size: 10px; font-weight: 700;
@@ -50,7 +47,7 @@ QToolButton#ccIconBtn:hover, QToolButton#ccWinBtn:hover { background: @hover; }
 QToolButton#ccIconBtn:pressed, QToolButton#ccWinBtn:pressed { background: @active; }
 QToolButton#ccIconBtn:focus, QToolButton#ccWinBtn:focus { border-color: @focus; }
 
-/* ---------- aviso (banner) --------------------------------------------------------- */
+/* Connection banner */
 QFrame#ccBanner { background: @warn_soft; border: none; border-bottom: 1px solid @warn_border; }
 QFrame#ccBanner[kind="error"] { background: @danger_soft; border-bottom-color: @danger_border; }
 QFrame#ccBanner[kind="info"]  { background: @info_soft; border-bottom-color: @info_border; }
@@ -71,7 +68,7 @@ QToolButton#ccMiniBtn {
 QToolButton#ccMiniBtn:hover { background: @hover; }
 QToolButton#ccMiniBtn:focus { border-color: @focus; }
 
-/* ---------- tela inicial ------------------------------------------------------------ */
+/* Welcome screen */
 QLabel#ccKicker   { color: @brand; font-size: 12px; font-weight: 600; }
 QLabel#ccHeadline { color: @text; font-size: 18px; font-weight: 600; }
 QLabel#ccLead     { color: @text2; font-size: 13px; }
@@ -91,7 +88,7 @@ QLabel#ccCardSub   { color: @text3; font-size: 12px; }
 QLabel#ccTip       { color: @text3; font-size: 12px; }
 QLabel#ccFootnote  { color: @text3; font-size: 11px; }
 
-/* ---------- conversa ---------------------------------------------------------------- */
+/* Conversation */
 QFrame#ccUserBubble {
     background: @raised; border: 1px solid @border; border-radius: 10px; border-top-right-radius: 4px;
 }
@@ -108,7 +105,7 @@ QLabel#ccWho     { color: @text; font-size: 12px; font-weight: 600; }
 QLabel#ccWhoMeta { color: @text3; font-size: 12px; }
 QLabel#ccModeTag { color: @text2; border: 1px solid @border2; border-radius: 4px; padding: 0 4px; font-size: 11px; }
 
-/* grupo de passos */
+/* Tool step group */
 QFrame#ccSteps { background: transparent; border: 1px solid @border; border-radius: 8px; }
 QFrame#ccStepsHead { background: transparent; border: 1px solid transparent; border-radius: 7px; }
 QFrame#ccStepsHead:hover { background: @surface; }
@@ -136,7 +133,7 @@ QPlainTextEdit#ccThinking {
     padding: 0 0 0 8px; font-size: 12px; font-style: italic;
 }
 
-/* resposta */
+/* Assistant response */
 QTextBrowser#ccAnswer {
     background: transparent; border: none; color: @text; font-size: 13px;
     selection-background-color: @selection; selection-color: @text;
@@ -154,7 +151,7 @@ QFrame#ccCallout[kind="error"] QLabel#ccCalloutText { color: @danger_text; }
 QFrame#ccCallout[kind="warn"]  QLabel#ccCalloutText { color: @warn_text; }
 QFrame#ccCallout[kind="info"]  QLabel#ccCalloutText { color: @info_text; }
 
-/* ---------- área de digitação --------------------------------------------------------- */
+/* Composer */
 QFrame#ccComposerArea { background: @bg; border: none; border-top: 1px solid @border; }
 QPushButton#ccQuick {
     background: transparent; color: @text2; border: 1px solid @border2; border-radius: 8px;
@@ -170,7 +167,7 @@ QFrame#ccComposer[drop="true"]  { border: 1px dashed @brand; }
 QPlainTextEdit#ccPrompt {
     background: transparent; border: none; color: @text; font-size: 13px; padding: 0;
     selection-background-color: @selection; selection-color: @text;
-    placeholder-text-color: @text3;   /* sem isto o Qt usa a cor do texto a 50% */
+    placeholder-text-color: @text3;   /* Keep Qt from using the default half-opacity placeholder color. */
 }
 QToolButton#ccChip {
     background: @raised; color: @text2; border: 1px solid @border2; border-radius: 6px;
@@ -209,7 +206,7 @@ QToolButton#ccSend[busy="true"]       { background: @surface; border: 1px solid 
 QToolButton#ccSend[busy="true"]:hover { background: @active; }
 QToolButton#ccSend:focus { border: 2px solid @focus; }
 
-/* ---------- menus (popup_menu() => translúcido p/ ter raio) ----------------------------- */
+/* Translucent popup menus with rounded corners */
 QMenu {
     background: @raised; color: @text; border: 1px solid @border2; border-radius: 8px;
     padding: 4px; font-size: 12px;
@@ -223,7 +220,7 @@ QMenu::indicator { width: 0; height: 0; }
 QMenu::separator { height: 1px; background: @border2; margin: 4px 6px; }
 QLabel#ccMenuSection { color: @text3; font-size: 11px; font-weight: 600; padding: 8px 8px 2px 8px; }
 
-/* ---------- rolagem fina (zera setas de 14px do FreeCAD) -------------------------------- */
+/* Thin scrollbars without FreeCAD's arrow buttons */
 QScrollBar:vertical { background: transparent; width: 10px; margin: 0; border: none; }
 QScrollBar::handle:vertical {
     background: @scroll; border: none; border-radius: 3px; min-height: 32px; margin: 2px 2px 2px 4px;
@@ -240,7 +237,7 @@ QScrollBar::up-arrow, QScrollBar::down-arrow, QScrollBar::left-arrow, QScrollBar
 }
 QScrollBar::add-page, QScrollBar::sub-page { background: none; }
 
-/* ---------- janela de desenho ------------------------------------------------------------- */
+/* Sketch dialog */
 QFrame#ccSketchBar  { background: @title; border: none; border-bottom: 1px solid @border; }
 QFrame#ccSketchFoot { background: @title; border: none; border-top: 1px solid @border; }
 QFrame#ccSeg { background: @surface; border: 1px solid @border2; border-radius: 8px; }
@@ -272,10 +269,10 @@ QPushButton#ccSecondary {
 QPushButton#ccSecondary:hover { background: @hover; border-color: @border3; }
 QPushButton#ccPrimary:focus, QPushButton#ccSecondary:focus { border: 2px solid @focus; }
 
-/* ---------- diálogos de formulário (IA local, texto do desenho) ------------------------- */
+/* Settings and sketch text dialogs */
 QDialog#ccSettings, QInputDialog { background: @bg; color: @text; font-size: 13px; }
 QDialog#ccSettings QLabel, QInputDialog QLabel { color: @text2; font-size: 12px; }
-/* (mesmo id + mais tipos ganharia: repetir o escopo do diálogo nas regras abaixo) */
+/* Repeat the dialog scope to match or exceed FreeCAD's stylesheet specificity. */
 QDialog#ccSettings QLabel#ccDlgTitle { color: @text; font-size: 15px; font-weight: 600; }
 QDialog#ccSettings QLabel#ccHint     { color: @text3; font-size: 12px; }
 QDialog#ccSettings QLabel#ccSection  { color: @text3; font-size: 10px; font-weight: 700; padding-top: 2px; }
@@ -296,7 +293,7 @@ QInputDialog QLineEdit:focus { border-color: @focus; }
 QDialog#ccSettings QLineEdit:disabled, QDialog#ccSettings QComboBox:disabled { color: @text4; background: @bg; }
 QDialog#ccSettings QComboBox { padding-right: 24px; }
 QDialog#ccSettings QComboBox::drop-down { border: none; width: 22px; background: transparent; }
-/* a seta é pintada pelo Combo (chatcad_settings); a da folha do FreeCAD não pode somar outra */
+/* Combo draws its own arrow; suppress the native arrow. */
 QDialog#ccSettings QComboBox::down-arrow { image: none; border: none; width: 0; height: 0; }
 QDialog#ccSettings QComboBox QAbstractItemView {
     background: @raised; color: @text; border: 1px solid @border2; outline: none; padding: 4px;

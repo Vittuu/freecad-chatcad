@@ -4,7 +4,7 @@ An AI agent side panel for [FreeCAD](https://www.freecad.org/). Describe a part,
 
 Pick the agent you like: **Claude Code**, **OpenAI Codex**, **Google Antigravity**, or a **local model** through [Ollama](https://ollama.com) (or any OpenAI-compatible server such as LM Studio), on your own computer or on another PC of yours with a GPU.
 
-> **Status: alpha.** Tested on Windows 11 with FreeCAD 1.1.4. Linux and macOS should work but are untested. The interface is in Brazilian Portuguese (translations welcome).
+> **Status: alpha.** Tested on Windows 11 with FreeCAD 1.1.4. Linux and macOS should work but are untested. The interface defaults to English. Brazilian Portuguese strings live in `chatcad_pt_br.json`. To switch to Brazilian Portuguese, select it under **More options → Language** and restart FreeCAD.
 
 > [!WARNING]
 > **Local AI is not there yet.** The local provider works and is fully integrated, but in our tests local models (qwen3:8b, qwen3.5:9b, qwen3.8:27b, on a laptop CPU and on a desktop GPU) only handled simple parts; **every real multi-feature part failed**, even when asked one feature at a time. For real work, use Codex, Claude Code or Antigravity. See [Tests](#tests) for the numbers and photos.
@@ -39,15 +39,15 @@ FreeCAD ── Chat CAD ───┤                                            
   panel                └─ Local provider ──> Ollama / OpenAI-compatible HTTP ──> tools run in-process ┘
 ```
 
-- **CLI providers** run the agent CLI headless, stream its JSON events into the chat, and give it exactly one MCP server: [freecad-mcp](https://github.com/neka-nat/freecad-mcp), which drives the running FreeCAD.
-- **Local provider** runs its own agent loop inside FreeCAD (no CLI, no MCP): a small, fixed tool set (`run_python`, `get_document`, `set_parameter`, `view_screenshot`), short Portuguese prompts tuned for 4–30B models, helpers such as `param()`, `liga()`, `arestas()` and `arredonda()`, error hints in Portuguese, and guards against the classic small-model failures (tool calls written as text, code shown instead of run, promising an action and stopping, answers cut by the length limit, the same failing call repeated).
+- **CLI providers** run the agent CLI headless, stream its JSON events into the chat, and use a FreeCAD MCP server to drive the running application. Codex can reuse a configured HTTP bridge. The default CLI setup uses [freecad-mcp](https://github.com/neka-nat/freecad-mcp).
+- **Local provider** runs its own agent loop inside FreeCAD (no CLI, no MCP): a small, fixed tool set (`run_python`, `get_document`, `set_parameter`, `view_screenshot`), short prompts tuned for 4–30B models, helpers such as `param()`, `liga()`, `arestas()` and `arredonda()`, localized error hints, and guards against the classic small-model failures (tool calls written as text, code shown instead of run, promising an action and stopping, answers cut by the length limit, the same failing call repeated).
 
 ## Requirements
 
 1. **FreeCAD 1.0+** (tested with 1.1.4).
 2. **For the CLI providers:** [uv](https://docs.astral.sh/uv/) (to run `freecad-mcp` with `uvx`) and **the freecad-mcp FreeCAD addon**: copy `addon/FreeCADMCP` from [neka-nat/freecad-mcp](https://github.com/neka-nat/freecad-mcp) into your FreeCAD `Mod` folder, restart FreeCAD, switch to the **MCP Addon** workbench and enable **FreeCAD MCP → Auto-Start Server**. Then at least one CLI, logged in:
    - [Claude Code](https://docs.claude.com/en/docs/claude-code): run `claude` once and `/login`.
-   - [Codex CLI](https://github.com/openai/codex): `codex login`. The panel passes its MCP config on the command line.
+   - [Codex CLI](https://github.com/openai/codex): `codex login`. The panel passes its MCP config on the command line. An existing HTTP MCP server named `freecad` in the Codex user config can also be used. In that case, start the configured bridge inside FreeCAD before sending a prompt.
    - [Antigravity CLI](https://antigravity.google/docs/cli) (`agy`): log in once, then register the server and allow its tools (headless mode can't ask):
      ```bash
      agy mcp add freecad -- uvx --python ">=3.12" freecad-mcp
@@ -142,9 +142,10 @@ Same part, split into 8 short messages in one conversation (basket, back plate, 
 
 | Suite | What it covers | Result |
 |---|---|---|
-| `tests/test_llm.py` | prompt, stream parsers (Ollama NDJSON, OpenAI SSE), argument repair, tool calls leaked as text, history compaction, thinking modes | 31 / 31 |
+| `tests/test_i18n.py` | English fallback, Portuguese catalog coverage and formatted messages | 4 / 4 |
+| `tests/test_llm.py` | prompt, stream parsers (Ollama NDJSON, OpenAI SSE), argument repair, tool calls leaked as text, history compaction, thinking modes | 32 / 32 |
 | `tests/qt_test_agent.py` | local agent loop against a fake Ollama server: steps, stop, gates, nudges, vision bridge, prewarm | 61 / 61 |
-| `tests/qt_test_backend.py` | CLI providers with fake executables: event parsing, errors, auth checks | 36 / 36 |
+| `tests/qt_test_backend.py` | CLI providers with fake executables: event parsing, errors, auth checks | 43 / 43 |
 | `tests/qt_test_ui.py` | the panel offscreen, dark and light themes: every provider, conversation rendering, attachments, stop/queue, menus | 143 / 143 |
 | `tests/fc_test_tools.py` | FreeCAD tools in `freecadcmd`: run/rollback/undo, timeouts, parameters, backups, verification, helpers | 78 / 78 |
 
@@ -155,7 +156,7 @@ Run them with FreeCAD's Python (`QT_QPA_PLATFORM=offscreen`, and a temporary `FR
 The agents run **Python code inside your FreeCAD session** with your user's permissions.
 
 - **Claude Code:** only the `freecad` MCP server is loaded (`--strict-mcp-config`); shell/edit/web tools are disallowed.
-- **Codex:** runs with the `read-only` sandbox; only the `freecad` tools are pre-approved.
+- **Codex:** runs with the `read-only` sandbox. The stdio setup lets Codex call the FreeCAD tools. With a loopback HTTP bridge, Chat CAD defaults `execute_python` and `get_output_page` to approved for the headless CLI. Explicit Codex approval settings and the bridge's own review settings still apply.
 - **Antigravity:** only `mcp(freecad/*)` is allowed.
 - **Local:** tools run in-process; each step is a FreeCAD transaction (rolled back on error), infinite loops are stopped, and nothing is sent anywhere except the model server you configure.
 

@@ -1,10 +1,12 @@
-"""Tokens de tema do Chat CAD (derivados do tema ativo do FreeCAD)."""
+"""Chat CAD theme tokens derived from the active FreeCAD theme."""
+from chatcad_i18n import tr
+
 import os
 import re
 
 try:
     from PySide import QtCore, QtGui, QtWidgets
-except ImportError:                                   # testes offscreen fora do FreeCAD
+except ImportError:                                   # Offscreen tests outside FreeCAD
     from PySide6 import QtCore, QtGui, QtWidgets
 try:
     import FreeCAD as App
@@ -43,7 +45,7 @@ LIGHT = {
     "scroll": "rgba(0, 0, 0, 0.14)", "scroll_hover": "rgba(0, 0, 0, 0.28)",
     "scrim": "rgba(0, 0, 0, 0.60)",
 }
-T = {}          # tokens ativos (preenchido por tokens())
+T = {}          # Active colors populated by tokens()
 
 
 def _mix(a, b, t):
@@ -85,7 +87,7 @@ def tokens(dark=None):
 
 
 def ensure():
-    """Tokens prontos (para widgets criados fora do install(), ex.: testes e diálogos)."""
+    """Initialize tokens for widgets constructed outside install()."""
     return T or tokens()
 
 
@@ -93,7 +95,7 @@ def load_qss(path=None, t=None):
     t = t or ensure()
     with open(path or os.path.join(HERE, "chatcad.qss"), encoding="utf-8") as f:
         css = f.read()
-    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)            # comentários citam @tokens
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.S)            # Comments can contain token names.
 
     def sub(m):
         k = m.group(1)
@@ -101,7 +103,7 @@ def load_qss(path=None, t=None):
             return t[k]
         if App is not None:
             try:
-                App.Console.PrintWarning(f"Chat CAD: token QSS desconhecido @{k}\n")
+                App.Console.PrintWarning(tr('Chat CAD: Unknown QSS token @{0}\n', k))
             except Exception:
                 pass
         return m.group(0)
@@ -126,7 +128,7 @@ def mono_font(px=12):
 
 
 def popup_menu(parent):
-    """QMenu com cantos arredondados de verdade."""
+    """Create a menu with rounded corners."""
     m = QtWidgets.QMenu(parent)
     m.setWindowFlags(m.windowFlags() | QtCore.Qt.FramelessWindowHint | QtCore.Qt.NoDropShadowWindowHint)
     m.setAttribute(QtCore.Qt.WA_TranslucentBackground)
@@ -134,7 +136,7 @@ def popup_menu(parent):
 
 
 def set_prop(w, name, value):
-    """Propriedade dinâmica + repolish (só quando muda)."""
+    """Update a dynamic property and repolish only when it changes."""
     if w.property(name) != value:
         w.setProperty(name, value)
         w.style().unpolish(w)
